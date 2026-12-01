@@ -1,0 +1,2612 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from "react";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  ArrowDownUp,
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  FolderKanban,
+  FolderOpen,
+  FolderOutput,
+  HelpCircle,
+  Loader2,
+  Moon,
+  PanelLeft,
+  PanelRight,
+  Redo2,
+  RotateCcw,
+  Search,
+  Settings,
+  Sparkles,
+  Sun,
+  Undo2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { CompareView } from "./components/CompareView";
+import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
+import { ExtractModal, type ExtractScope } from "./components/ExtractModal";
+import { Filmstrip } from "./components/Filmstrip";
+import { GridView } from "./components/GridView";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { SegmentedControl } from "./components/SegmentedControl";
+import { SettingsModal } from "./components/SettingsModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
+import { Sidebar } from "./components/Sidebar";
+import { ToggleSwitch } from "./components/ToggleSwitch";
+import {
+  TutorialOverlay,
+  type TutorialLiveStatus,
+} from "./components/TutorialOverlay";
+import type {
+  CacheStats,
+  ExtractProgress,
+  ExtractResult,
+  FolderLayout,
+  HistoryEntry as FolderHistoryEntry,
+  LibraryStore,
+  MediaItem,
+  MediaStatus,
+  MediaTypeFilter,
+  Project,
+  SortDir,
+  SortKey,
+  StatusFilter,
+  ThemeMode,
+  ViewMode,
+} from "./types";
+
+const RECENT_DIRS_KEY = "image_select_recent_dirs";
+const TUTORIAL_DONE_KEY = "image_select_tutorial_done";
+
+function normPath(p: string): string {
+  return p.replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function folderBaseName(p: string): string {
+  const cleaned = p.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
+
+interface HistoryEntry {
+  id: string;
+  prevStatus: MediaStatus;
+  nextStatus: MediaStatus;
+  prevTags: string[];
+  nextTags: string[];
+}
+
+const DRAG_DEADZONE = 4;
+const MIN_SCALE = 1;
+const MAX_SCALE = 5;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getFormatLabel(item: MediaItem): string {
+  if (item.media_type === "video") return "VIDEO";
+  if (item.jpg_path && item.raw_path) return "JPG + RAW";
+  if (item.raw_path) return "RAW";
+  return "JPG";
+}
+
+function clamp(val: number, max: number): number {
+  return Math.min(max, Math.max(-max, val));
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem("image_select_theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {}
+    return "dark";
+  });
+  const [showSidebar, setShowSidebar] = useState<boolean>(true);
+  const [showInspector, setShowInspector] = useState<boolean>(true);
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
+
+  const [activePaths, setActivePaths] = useState<string[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const rootDir = activePaths[0] ?? "";
+  const [recursive, setRecursive] = useState<boolean>(false);
+  const [items, setItems] = useState<MediaItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string>("");
+  const [isDragOver, setIsDragOver] = useState<boolean>(false);
+
+  const [typeFilter, setTypeFilter] = useState<MediaTypeFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [ftsIds, setFtsIds] = useState<Set<string> | null>(null);
+
+  const [sortKey, setSortKey] = useState<SortKey>("name");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [xmpSyncEnabled, setXmpSyncEnabled] = useState<boolean>(true);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [autoAdvance, setAutoAdvance] = useState<boolean>(true);
+  const [rawPreviewMap, setRawPreviewMap] = useState<Record<string, string>>(
+    {}
+  );
+  const [imgLoaded, setImgLoaded] = useState<boolean>(true);
+  const [videoUnsupported, setVideoUnsupported] = useState<boolean>(false);
+
+  // Affine Pan/Zoom state
+  const [scale, setScale] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  }>({ active: false, moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
+
+  // Extract modal state
+  const [showExtractModal, setShowExtractModal] = useState<boolean>(false);
+  const [extractScope, setExtractScope] = useState<ExtractScope>("keep_all");
+  const [extractDir, setExtractDir] = useState<string>("");
+  const [extractMode, setExtractMode] = useState<"copy" | "move">("copy");
+  const [rawOption, setRawOption] = useState<"both" | "jpg_only" | "raw_only">(
+    "both"
+  );
+  const [folderLayout, setFolderLayout] = useState<FolderLayout>("flat");
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const [library, setLibrary] = useState<LibraryStore>({
+    history: [],
+    projects: [],
+  });
+  const libraryRef = useRef<LibraryStore>(library);
+  const [undoStack, setUndoStack] = useState<HistoryEntry[][]>([]);
+  const [redoStack, setRedoStack] = useState<HistoryEntry[][]>([]);
+  const [showShortcuts, setShowShortcuts] = useState<boolean>(false);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showTutorial, setShowTutorial] = useState<boolean>(false);
+  const [tutorialStep, setTutorialStep] = useState<number>(0);
+  const [sampleLoading, setSampleLoading] = useState<boolean>(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [cardMinWidth, setCardMinWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("image_select_card_width"));
+      return saved >= 136 && saved <= 260 ? saved : 178;
+    } catch {
+      return 178;
+    }
+  });
+  const [extracting, setExtracting] = useState<boolean>(false);
+  const [extractProgress, setExtractProgress] =
+    useState<ExtractProgress | null>(null);
+  const [extractResult, setExtractResult] = useState<ExtractResult | null>(
+    null
+  );
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const saveLibTimerRef = useRef<number | null>(null);
+  const dirtyIdsRef = useRef<Set<string>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600);
+  }, []);
+
+  const persistLibrary = useCallback(
+    (nextStore: LibraryStore, immediate = true) => {
+      libraryRef.current = nextStore;
+      setLibrary(nextStore);
+      if (saveLibTimerRef.current) {
+        window.clearTimeout(saveLibTimerRef.current);
+        saveLibTimerRef.current = null;
+      }
+      if (immediate) {
+        invoke("save_library", { store: nextStore }).catch((err) =>
+          console.error("Failed to save library:", err)
+        );
+      } else {
+        saveLibTimerRef.current = window.setTimeout(() => {
+          invoke("save_library", { store: libraryRef.current }).catch((err) =>
+            console.error("Failed to save library:", err)
+          );
+        }, 280);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    invoke<LibraryStore>("load_library")
+      .then((store) => {
+        let next = store;
+        if (store.history.length === 0) {
+          try {
+            const raw = localStorage.getItem(RECENT_DIRS_KEY);
+            const old: string[] = raw ? JSON.parse(raw) : [];
+            if (Array.isArray(old) && old.length > 0) {
+              next = {
+                ...store,
+                history: old.map((p, idx) => ({
+                  path: p,
+                  note: "",
+                  total: 0,
+                  reviewed: 0,
+                  kept: 0,
+                  last_opened_ms: Date.now() - idx * 1000,
+                })),
+              };
+              invoke("save_library", { store: next }).catch(() => {});
+            }
+          } catch {}
+        }
+        libraryRef.current = next;
+        setLibrary(next);
+
+        let doneLocal = false;
+        try {
+          doneLocal = localStorage.getItem(TUTORIAL_DONE_KEY) === "1";
+        } catch {}
+        if (!next.tutorial_completed && !doneLocal) {
+          setTutorialStep(0);
+          setShowTutorial(true);
+        }
+      })
+      .catch(() => {
+        try {
+          if (localStorage.getItem(TUTORIAL_DONE_KEY) !== "1") {
+            setTutorialStep(0);
+            setShowTutorial(true);
+          }
+        } catch {}
+      });
+  }, []);
+
+  const syncHistoryProgress = useCallback(
+    (
+      folderPaths: string[],
+      mediaItems: MediaItem[],
+      updateTimestamp: boolean,
+      immediateSave: boolean
+    ) => {
+      if (folderPaths.length === 0) return;
+      const cur = libraryRef.current;
+      const now = Date.now();
+      const nextHistory = [...cur.history];
+
+      for (const folderPath of folderPaths) {
+        const nPath = normPath(folderPath);
+        const scoped = mediaItems.filter(
+          (i) => normPath(i.root_dir || folderPath) === nPath
+        );
+        const total = scoped.length;
+        const reviewed = scoped.filter((i) => i.status !== "pending").length;
+        const kept = scoped.filter((i) => i.status === "keep").length;
+
+        const existingIdx = nextHistory.findIndex(
+          (h) => normPath(h.path) === nPath
+        );
+        const prevNote = existingIdx >= 0 ? nextHistory[existingIdx].note : "";
+        const prevTs =
+          existingIdx >= 0 ? nextHistory[existingIdx].last_opened_ms : now;
+        const updatedEntry: FolderHistoryEntry = {
+          path: existingIdx >= 0 ? nextHistory[existingIdx].path : folderPath,
+          note: prevNote,
+          total,
+          reviewed,
+          kept,
+          last_opened_ms: updateTimestamp ? now : prevTs,
+        };
+        if (existingIdx >= 0) {
+          nextHistory[existingIdx] = updatedEntry;
+        } else {
+          nextHistory.unshift(updatedEntry);
+        }
+      }
+
+      nextHistory.sort((a, b) => b.last_opened_ms - a.last_opened_ms);
+      persistLibrary({ ...cur, history: nextHistory }, immediateSave);
+    },
+    [persistLibrary]
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("image_select_theme", theme);
+    } catch {}
+  }, [theme]);
+
+  const resetZoom = useCallback(() => {
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+
+  // SQLite FTS5 Search query
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q || activePaths.length === 0) {
+      setFtsIds(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      invoke<string[]>("search_fts", { dirPaths: activePaths, query: q })
+        .then((ids) => setFtsIds(new Set(ids)))
+        .catch(() => setFtsIds(null));
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, activePaths]);
+
+  // Listen to extract-progress events
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<ExtractProgress>("extract-progress", (ev) => {
+      setExtractProgress(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = items.filter((item) => {
+      if (typeFilter !== "all" && item.media_type !== typeFilter) return false;
+      if (statusFilter !== "all" && item.status !== statusFilter) return false;
+      if (tagFilter && !item.tags.includes(tagFilter)) return false;
+      if (q) {
+        if (ftsIds) {
+          if (!ftsIds.has(item.id)) return false;
+        } else {
+          const hay = `${item.base_name} ${item.tags.join(" ")} ${
+            item.description
+          }`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+      }
+      return true;
+    });
+
+    const dirMul = sortDir === "asc" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === "name") {
+        cmp = a.base_name
+          .toLowerCase()
+          .localeCompare(b.base_name.toLowerCase());
+      } else if (sortKey === "modified") {
+        cmp = a.modified_ms - b.modified_ms;
+      } else {
+        cmp = a.file_size - b.file_size;
+      }
+      if (cmp === 0) {
+        cmp = a.base_name
+          .toLowerCase()
+          .localeCompare(b.base_name.toLowerCase());
+      }
+      return cmp * dirMul;
+    });
+  }, [
+    items,
+    typeFilter,
+    statusFilter,
+    tagFilter,
+    searchQuery,
+    ftsIds,
+    sortKey,
+    sortDir,
+  ]);
+
+  const activeIndex = useMemo(() => {
+    if (filteredItems.length === 0) return -1;
+    const idx = filteredItems.findIndex((i) => i.id === selectedId);
+    return idx >= 0 ? idx : 0;
+  }, [filteredItems, selectedId]);
+
+  const activeItem = activeIndex >= 0 ? filteredItems[activeIndex] : null;
+
+  const compareItems = useMemo(() => {
+    if (selectedIds.length >= 2) {
+      const set = new Set(selectedIds);
+      return filteredItems.filter((i) => set.has(i.id)).slice(0, 4);
+    }
+    if (activeIndex >= 0 && activeIndex + 1 < filteredItems.length) {
+      return [filteredItems[activeIndex], filteredItems[activeIndex + 1]];
+    }
+    return activeItem ? [activeItem] : [];
+  }, [selectedIds, filteredItems, activeIndex, activeItem]);
+
+  const stats = useMemo(() => {
+    let images = 0;
+    let videos = 0;
+    let keep = 0;
+    let reject = 0;
+    let pending = 0;
+    for (const item of items) {
+      if (item.media_type === "image") images++;
+      else videos++;
+      if (item.status === "keep") keep++;
+      else if (item.status === "reject") reject++;
+      else pending++;
+    }
+    return { total: items.length, images, videos, keep, reject, pending };
+  }, [items]);
+
+  const allTags = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of items) {
+      for (const t of item.tags) {
+        map.set(t, (map.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(map.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [items]);
+
+  const refreshCacheStats = useCallback(() => {
+    invoke<CacheStats>("get_cache_stats")
+      .then(setCacheStats)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshCacheStats();
+  }, [refreshCacheStats]);
+
+  const handleClearCache = useCallback(async () => {
+    try {
+      await invoke("clear_cache");
+      refreshCacheStats();
+      showToast("预览缓存已清理");
+    } catch (err) {
+      showToast(String(err));
+    }
+  }, [refreshCacheStats, showToast]);
+
+  const loadDirectories = useCallback(
+    async (
+      dirPaths: string[],
+      isRecursive: boolean,
+      projectId: string | null = null,
+      focusFile?: string | null
+    ) => {
+      const cleaned = Array.from(
+        new Set(dirPaths.map((d) => d.trim()).filter(Boolean))
+      );
+      setActivePaths(cleaned);
+      setActiveProjectId(projectId);
+      if (cleaned.length === 0) {
+        setItems([]);
+        setSelectedId(null);
+        setSelectedIds([]);
+        setErrorMsg("");
+        return;
+      }
+
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const scanned = await invoke<MediaItem[]>("scan_folders", {
+          dirPaths: cleaned,
+          recursive: isRecursive,
+        });
+        setItems(scanned);
+        let initialId = scanned.length > 0 ? scanned[0].id : null;
+        if (focusFile) {
+          const found = scanned.find(
+            (i) =>
+              i.jpg_path === focusFile ||
+              i.raw_path === focusFile ||
+              i.video_path === focusFile
+          );
+          if (found) initialId = found.id;
+        }
+        setSelectedId(initialId);
+        setSelectedIds(initialId ? [initialId] : []);
+
+        const projObj = projectId
+          ? libraryRef.current.projects.find((p) => p.id === projectId)
+          : null;
+        const pathSep = cleaned[0].includes("\\") ? "\\" : "/";
+        const parentDir = cleaned[0].replace(/[\\/][^\\/]+$/, "");
+        setExtractDir(
+          projObj
+            ? `${parentDir ? `${parentDir}${pathSep}` : pathSep}${projObj.name}_Selected`
+            : `${cleaned[0]}_Selected`
+        );
+        setTagFilter(null);
+        setUndoStack([]);
+        setRedoStack([]);
+        resetZoom();
+
+        syncHistoryProgress(cleaned, scanned, true, true);
+
+        // Low-priority RAW preview prefetch for first 8 RAW-only items
+        const rawPrefetch = scanned
+          .filter((i) => i.media_type === "image" && !i.jpg_path && i.raw_path)
+          .slice(0, 8)
+          .map((i) => i.raw_path as string);
+        if (rawPrefetch.length > 0) {
+          invoke("prefetch_raw_previews", { paths: rawPrefetch }).catch(
+            () => {}
+          );
+        }
+        refreshCacheStats();
+      } catch (err) {
+        setItems([]);
+        setErrorMsg(String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [resetZoom, refreshCacheStats, syncHistoryProgress]
+  );
+
+  const loadDirectory = useCallback(
+    async (dir: string, isRecursive: boolean, focusFile?: string | null) => {
+      await loadDirectories([dir], isRecursive, null, focusFile);
+    },
+    [loadDirectories]
+  );
+
+  // Native Drag-and-Drop folder/file open
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setIsDragOver(true);
+        } else if (event.payload.type === "leave") {
+          setIsDragOver(false);
+        } else if (event.payload.type === "drop") {
+          setIsDragOver(false);
+          const droppedPath = event.payload.paths?.[0];
+          if (!droppedPath) return;
+          try {
+            const target = await invoke<{
+              dir_path: string;
+              focus_file: string | null;
+            }>("resolve_drop_path", { path: droppedPath });
+            await loadDirectory(
+              target.dir_path,
+              recursive,
+              target.focus_file
+            );
+          } catch (err) {
+            showToast(String(err));
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      unlisten?.();
+    };
+  }, [loadDirectory, recursive, showToast]);
+
+  const handleOpenFolder = async () => {
+    const selected = await invoke<string | null>("pick_folder", {
+      title: "选择要审片的图片/视频文件夹",
+    });
+    if (selected) {
+      await loadDirectory(selected, recursive);
+    }
+  };
+
+  const handleOpenProject = useCallback(
+    async (projectId: string) => {
+      const proj = libraryRef.current.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      if (proj.folders.length === 0) {
+        setActiveProjectId(proj.id);
+        setActivePaths([]);
+        setItems([]);
+        setErrorMsg("");
+        showToast(`项目「${proj.name}」暂无文件夹，请在左侧“添加文件夹”`);
+        return;
+      }
+      await loadDirectories(
+        proj.folders.map((f) => f.path),
+        recursive,
+        proj.id
+      );
+    },
+    [loadDirectories, recursive, showToast]
+  );
+
+  const handleCreateProject = useCallback(
+    (name: string) => {
+      const proj: Project = {
+        id: `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        note: "",
+        folders: [],
+        created_ms: Date.now(),
+      };
+      const cur = libraryRef.current;
+      persistLibrary({ ...cur, projects: [proj, ...cur.projects] }, true);
+      showToast(`已创建项目「${name}」`);
+    },
+    [persistLibrary, showToast]
+  );
+
+  const handleUpdateProjectMeta = useCallback(
+    (projectId: string, name: string, note: string) => {
+      const cur = libraryRef.current;
+      persistLibrary(
+        {
+          ...cur,
+          projects: cur.projects.map((p) =>
+            p.id === projectId ? { ...p, name, note } : p
+          ),
+        },
+        true
+      );
+      showToast("已更新项目名称/备注");
+    },
+    [persistLibrary, showToast]
+  );
+
+  const handleDeleteProject = useCallback(
+    (projectId: string) => {
+      const cur = libraryRef.current;
+      persistLibrary(
+        {
+          ...cur,
+          projects: cur.projects.filter((p) => p.id !== projectId),
+        },
+        true
+      );
+      if (activeProjectId === projectId) {
+        setActiveProjectId(null);
+        setActivePaths([]);
+        setItems([]);
+      }
+      showToast("已删除项目（原文件夹与文件不受影响）");
+    },
+    [persistLibrary, activeProjectId, showToast]
+  );
+
+  const handleAddFolderToProject = useCallback(
+    async (projectId: string, folderPath?: string) => {
+      let targetPath = folderPath;
+      if (!targetPath) {
+        const picked = await invoke<string | null>("pick_folder", {
+          title: "选择要加入项目的文件夹",
+        });
+        if (!picked) return;
+        targetPath = picked;
+      }
+      const cur = libraryRef.current;
+      const proj = cur.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      const targetNorm = normPath(targetPath);
+      if (proj.folders.some((f) => normPath(f.path) === targetNorm)) {
+        showToast("该文件夹已在项目中");
+        return;
+      }
+      const updatedProjects = cur.projects.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              folders: [...p.folders, { path: targetPath!, note: "" }],
+            }
+          : p
+      );
+      persistLibrary({ ...cur, projects: updatedProjects }, true);
+      showToast(`已加入项目「${proj.name}」`);
+
+      if (activeProjectId === projectId) {
+        const nextFolders = [
+          ...proj.folders.map((f) => f.path),
+          targetPath,
+        ];
+        await loadDirectories(nextFolders, recursive, projectId);
+      }
+    },
+    [persistLibrary, activeProjectId, loadDirectories, recursive, showToast]
+  );
+
+  const handleUpdateProjectFolderNote = useCallback(
+    (projectId: string, folderPath: string, note: string) => {
+      const cur = libraryRef.current;
+      const targetNorm = normPath(folderPath);
+      persistLibrary(
+        {
+          ...cur,
+          projects: cur.projects.map((p) =>
+            p.id === projectId
+              ? {
+                  ...p,
+                  folders: p.folders.map((f) =>
+                    normPath(f.path) === targetNorm ? { ...f, note } : f
+                  ),
+                }
+              : p
+          ),
+        },
+        true
+      );
+      showToast(note ? `已设置备注「${note}」（原目录未改名）` : "已清除文件夹备注");
+    },
+    [persistLibrary, showToast]
+  );
+
+  const handleRemoveFolderFromProject = useCallback(
+    async (projectId: string, folderPath: string) => {
+      const cur = libraryRef.current;
+      const targetNorm = normPath(folderPath);
+      let remaining: string[] = [];
+      persistLibrary(
+        {
+          ...cur,
+          projects: cur.projects.map((p) => {
+            if (p.id !== projectId) return p;
+            const nextF = p.folders.filter((f) => normPath(f.path) !== targetNorm);
+            remaining = nextF.map((f) => f.path);
+            return { ...p, folders: nextF };
+          }),
+        },
+        true
+      );
+      showToast("已从项目中移出文件夹");
+      if (activeProjectId === projectId) {
+        if (remaining.length === 0) {
+          setActivePaths([]);
+          setItems([]);
+        } else {
+          await loadDirectories(remaining, recursive, projectId);
+        }
+      }
+    },
+    [persistLibrary, activeProjectId, loadDirectories, recursive, showToast]
+  );
+
+  const handleUpdateHistoryNote = useCallback(
+    (path: string, note: string) => {
+      const cur = libraryRef.current;
+      const targetNorm = normPath(path);
+      persistLibrary(
+        {
+          ...cur,
+          history: cur.history.map((h) =>
+            normPath(h.path) === targetNorm ? { ...h, note } : h
+          ),
+        },
+        true
+      );
+      showToast(note ? `已设置备注「${note}」（原目录未改名）` : "已清除文件夹备注");
+    },
+    [persistLibrary, showToast]
+  );
+
+  const handleRemoveHistoryEntry = useCallback(
+    (path: string) => {
+      const cur = libraryRef.current;
+      const targetNorm = normPath(path);
+      persistLibrary(
+        {
+          ...cur,
+          history: cur.history.filter((h) => normPath(h.path) !== targetNorm),
+        },
+        true
+      );
+    },
+    [persistLibrary]
+  );
+
+  const persistChanges = useCallback(
+    (nextItems: MediaItem[], changedIds: string[]) => {
+      if (activePaths.length === 0 || changedIds.length === 0) return;
+      syncHistoryProgress(activePaths, nextItems, false, false);
+      for (const id of changedIds) dirtyIdsRef.current.add(id);
+
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(async () => {
+        const dirtySet = new Set(dirtyIdsRef.current);
+        dirtyIdsRef.current.clear();
+        const changes = nextItems
+          .filter((i) => dirtySet.has(i.id))
+          .map((i) => ({
+            root_dir: i.root_dir || rootDir,
+            id: i.id,
+            dir_path: i.dir_path,
+            base_name: i.base_name,
+            media_type: i.media_type,
+            jpg_path: i.jpg_path,
+            raw_path: i.raw_path,
+            video_path: i.video_path,
+            status: i.status,
+            tags: i.tags,
+            description: i.description,
+            modified_ms: i.modified_ms,
+          }));
+
+        if (changes.length === 0) return;
+        try {
+          await invoke("save_item_changes", {
+            dirPath: rootDir || null,
+            changes,
+            syncXmp: xmpSyncEnabled,
+          });
+        } catch (err) {
+          console.error("Failed to save state:", err);
+        }
+      }, 280);
+    },
+    [activePaths, rootDir, xmpSyncEnabled, syncHistoryProgress]
+  );
+
+  const resolvePreviewSrc = useCallback(
+    (item: MediaItem): string | null => {
+      if (item.media_type === "video" && item.video_path) {
+        return convertFileSrc(item.video_path);
+      }
+      if (item.jpg_path) {
+        return convertFileSrc(item.jpg_path);
+      }
+      if (item.raw_path && rawPreviewMap[item.raw_path]) {
+        return convertFileSrc(rawPreviewMap[item.raw_path]);
+      }
+      return null;
+    },
+    [rawPreviewMap]
+  );
+
+  // Extract full embedded JPEG for RAW-only items in single/compare view
+  useEffect(() => {
+    let targets: MediaItem[] = [];
+    if (viewMode === "single" && activeIndex >= 0) {
+      targets = [
+        filteredItems[activeIndex],
+        filteredItems[activeIndex + 1],
+        filteredItems[activeIndex - 1],
+      ].filter(Boolean);
+    } else if (viewMode === "compare") {
+      targets = compareItems;
+    }
+
+    for (const item of targets) {
+      if (
+        item.media_type === "image" &&
+        !item.jpg_path &&
+        item.raw_path &&
+        !rawPreviewMap[item.raw_path]
+      ) {
+        const rawPath = item.raw_path;
+        invoke<string>("get_raw_preview", { rawPath })
+          .then((cachedPath) => {
+            setRawPreviewMap((prev) =>
+              prev[rawPath] ? prev : { ...prev, [rawPath]: cachedPath }
+            );
+          })
+          .catch((e) => console.warn("RAW preview error:", e));
+      }
+    }
+  }, [viewMode, activeIndex, filteredItems, compareItems, rawPreviewMap]);
+
+  // Preload adjacent JPGs in single view
+  useEffect(() => {
+    if (viewMode !== "single" || activeIndex < 0) return;
+    const neighbors = [
+      filteredItems[activeIndex + 1],
+      filteredItems[activeIndex + 2],
+      filteredItems[activeIndex - 1],
+    ];
+    for (const n of neighbors) {
+      if (n && n.media_type === "image" && n.jpg_path) {
+        const img = new Image();
+        img.src = convertFileSrc(n.jpg_path);
+      }
+    }
+  }, [viewMode, activeIndex, filteredItems]);
+
+  // Prefetch next RAW previews in background when stepping through Single View
+  useEffect(() => {
+    if (viewMode !== "single" || activeIndex < 0) return;
+    const lookahead = filteredItems
+      .slice(activeIndex + 2, activeIndex + 8)
+      .filter((i) => i.media_type === "image" && !i.jpg_path && i.raw_path && !rawPreviewMap[i.raw_path])
+      .map((i) => i.raw_path as string);
+    if (lookahead.length > 0) {
+      invoke("prefetch_raw_previews", { paths: lookahead }).catch(() => {});
+    }
+  }, [viewMode, activeIndex, filteredItems, rawPreviewMap]);
+
+  const goRelative = useCallback(
+    (delta: number) => {
+      if (filteredItems.length === 0) return;
+      const nextIdx = Math.max(
+        0,
+        Math.min(filteredItems.length - 1, activeIndex + delta)
+      );
+      const nextId = filteredItems[nextIdx].id;
+      setSelectedId(nextId);
+      setSelectedIds([nextId]);
+      resetZoom();
+    },
+    [filteredItems, activeIndex, resetZoom]
+  );
+
+  const pushUndo = useCallback((entries: HistoryEntry[]) => {
+    if (entries.length === 0) return;
+    setUndoStack((prev) => [...prev.slice(-49), entries]);
+    setRedoStack([]);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const batch = undoStack[undoStack.length - 1];
+    const map = new Map(batch.map((e) => [e.id, e]));
+    const nextItems = items.map((item) => {
+      const entry = map.get(item.id);
+      return entry
+        ? { ...item, status: entry.prevStatus, tags: entry.prevTags }
+        : item;
+    });
+    setItems(nextItems);
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, batch]);
+    persistChanges(
+      nextItems,
+      batch.map((e) => e.id)
+    );
+    showToast("已撤销上一步操作");
+  }, [undoStack, items, persistChanges, showToast]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const batch = redoStack[redoStack.length - 1];
+    const map = new Map(batch.map((e) => [e.id, e]));
+    const nextItems = items.map((item) => {
+      const entry = map.get(item.id);
+      return entry
+        ? { ...item, status: entry.nextStatus, tags: entry.nextTags }
+        : item;
+    });
+    setItems(nextItems);
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, batch]);
+    persistChanges(
+      nextItems,
+      batch.map((e) => e.id)
+    );
+    showToast("已重做操作");
+  }, [redoStack, items, persistChanges, showToast]);
+
+  const updateItemsStatus = useCallback(
+    (targetIds: string[], status: MediaStatus, shouldAdvance: boolean) => {
+      const idSet = new Set(targetIds);
+      const entries: HistoryEntry[] = [];
+      const nextItems = items.map((item) => {
+        if (!idSet.has(item.id) || item.status === status) return item;
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: status,
+          prevTags: item.tags,
+          nextTags: item.tags,
+        });
+        return { ...item, status };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, targetIds);
+      }
+
+      if (shouldAdvance && autoAdvance && status !== "pending") {
+        if (activeIndex >= 0 && activeIndex + 1 < filteredItems.length) {
+          const nextId = filteredItems[activeIndex + 1].id;
+          setSelectedId(nextId);
+          setSelectedIds([nextId]);
+          resetZoom();
+        }
+      }
+    },
+    [
+      items,
+      pushUndo,
+      persistChanges,
+      autoAdvance,
+      activeIndex,
+      filteredItems,
+      resetZoom,
+    ]
+  );
+
+  const handleAddTag = useCallback(
+    (ids: string[], tag: string) => {
+      const idSet = new Set(ids);
+      const entries: HistoryEntry[] = [];
+      const nextItems = items.map((item) => {
+        if (!idSet.has(item.id) || item.tags.includes(tag)) return item;
+        const nextTags = [...item.tags, tag];
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: item.status,
+          prevTags: item.tags,
+          nextTags,
+        });
+        return { ...item, tags: nextTags };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, ids);
+      }
+    },
+    [items, pushUndo, persistChanges]
+  );
+
+  const handleRemoveTag = useCallback(
+    (id: string, tag: string) => {
+      const entries: HistoryEntry[] = [];
+      const nextItems = items.map((item) => {
+        if (item.id !== id || !item.tags.includes(tag)) return item;
+        const nextTags = item.tags.filter((t) => t !== tag);
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: item.status,
+          prevTags: item.tags,
+          nextTags,
+        });
+        return { ...item, tags: nextTags };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, [id]);
+      }
+    },
+    [items, pushUndo, persistChanges]
+  );
+
+  const handleChangeDescription = useCallback(
+    (id: string, description: string) => {
+      const nextItems = items.map((item) =>
+        item.id === id ? { ...item, description } : item
+      );
+      setItems(nextItems);
+      persistChanges(nextItems, [id]);
+    },
+    [items, persistChanges]
+  );
+
+  const handleGridSelect = useCallback(
+    (id: string, e: MouseEvent) => {
+      if (e.shiftKey && selectedId) {
+        const start = filteredItems.findIndex((i) => i.id === selectedId);
+        const end = filteredItems.findIndex((i) => i.id === id);
+        if (start >= 0 && end >= 0) {
+          const [lo, hi] = start <= end ? [start, end] : [end, start];
+          setSelectedIds(filteredItems.slice(lo, hi + 1).map((i) => i.id));
+          return;
+        }
+      }
+      if (e.ctrlKey || e.metaKey) {
+        setSelectedIds((prev) =>
+          prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+        );
+        setSelectedId(id);
+        return;
+      }
+      setSelectedId(id);
+      setSelectedIds([id]);
+    },
+    [selectedId, filteredItems]
+  );
+
+  const handleCopyFiles = useCallback(
+    async (targetItems: MediaItem[]) => {
+      const paths = targetItems
+        .map((i) => i.jpg_path || i.raw_path || i.video_path)
+        .filter((p): p is string => Boolean(p));
+      if (paths.length === 0) return;
+      try {
+        await invoke("copy_files_to_clipboard", { paths });
+        showToast(`已复制 ${paths.length} 个文件到剪贴板，可直接 Ctrl+V 粘贴`);
+      } catch (err) {
+        showToast(`复制失败: ${String(err)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleRevealFile = useCallback((path: string) => {
+    invoke("reveal_in_explorer", { path }).catch((e) =>
+      console.error("Reveal failed:", e)
+    );
+  }, []);
+
+  const clampPanForScale = useCallback(
+    (nextX: number, nextY: number, nextScale: number) => {
+      if (!viewportRef.current || !imgRef.current || nextScale <= 1.02) {
+        return { x: 0, y: 0 };
+      }
+      const vp = viewportRef.current.getBoundingClientRect();
+      const baseW = imgRef.current.offsetWidth;
+      const baseH = imgRef.current.offsetHeight;
+      const maxTx = Math.max(0, (baseW * nextScale - vp.width) / 2);
+      const maxTy = Math.max(0, (baseH * nextScale - vp.height) / 2);
+      return { x: clamp(nextX, maxTx), y: clamp(nextY, maxTy) };
+    },
+    []
+  );
+
+  const applyAnchorZoom = useCallback(
+    (targetScale: number, clientX?: number, clientY?: number) => {
+      const clampedScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, targetScale));
+      if (clampedScale <= 1.02) {
+        resetZoom();
+        return;
+      }
+      if (!viewportRef.current) {
+        setScale(clampedScale);
+        return;
+      }
+      const vp = viewportRef.current.getBoundingClientRect();
+      const centerX = vp.left + vp.width / 2;
+      const centerY = vp.top + vp.height / 2;
+      const offsetX = clientX !== undefined ? clientX - centerX : 0;
+      const offsetY = clientY !== undefined ? clientY - centerY : 0;
+      const ratio = clampedScale / scale;
+      const rawX = offsetX - (offsetX - pan.x) * ratio;
+      const rawY = offsetY - (offsetY - pan.y) * ratio;
+
+      setScale(clampedScale);
+      setPan(clampPanForScale(rawX, rawY, clampedScale));
+    },
+    [scale, pan, clampPanForScale, resetZoom]
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("image_select_card_width", String(cardMinWidth));
+    } catch {}
+  }, [cardMinWidth]);
+
+  const handleOpenContextMenu = useCallback(
+    (item: MediaItem, e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const inSelection = selectedIds.includes(item.id);
+      const targetIds =
+        inSelection && selectedIds.length > 1 ? selectedIds : [item.id];
+      if (!inSelection) {
+        setSelectedId(item.id);
+        setSelectedIds([item.id]);
+      }
+      const targetSet = new Set(targetIds);
+      const targetItems = items.filter((i) => targetSet.has(i.id));
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        item,
+        targetIds,
+        targetItems,
+      });
+    },
+    [selectedIds, items]
+  );
+
+  const handleCopyPath = useCallback(
+    async (path: string) => {
+      try {
+        await navigator.clipboard.writeText(path);
+        showToast("已复制文件路径");
+      } catch {
+        showToast(path);
+      }
+    },
+    [showToast]
+  );
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showSettings) {
+        if (e.key === "Escape") setShowSettings(false);
+        return;
+      }
+      if (showTutorial && tutorialStep === 0) {
+        return;
+      }
+      if (showShortcuts) {
+        if (e.key === "Escape" || e.key === "?") setShowShortcuts(false);
+        return;
+      }
+      if (showExtractModal) {
+        if (e.key === "Escape" && !extracting) setShowExtractModal(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (e.key === "Escape") {
+          (e.target as HTMLElement).blur();
+        }
+        return;
+      }
+
+      if (e.key === "?" || (e.shiftKey && e.key === "/")) {
+        e.preventDefault();
+        setShowShortcuts(true);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (selectedIds.length > 1) {
+          e.preventDefault();
+          setSelectedIds(activeItem ? [activeItem.id] : []);
+          return;
+        }
+        if (viewMode === "single" && scale > 1.05) {
+          e.preventDefault();
+          resetZoom();
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        if (filteredItems.length > 0) {
+          e.preventDefault();
+          setSelectedIds(filteredItems.map((i) => i.id));
+        }
+        return;
+      }
+
+      const selectedList = items.filter((i) => selectedIds.includes(i.id));
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+        const targets =
+          selectedList.length > 0 ? selectedList : activeItem ? [activeItem] : [];
+        if (targets.length > 0) {
+          e.preventDefault();
+          handleCopyFiles(targets);
+        }
+        return;
+      }
+
+      const actionTargetIds =
+        selectedIds.length > 1
+          ? selectedIds
+          : activeItem
+          ? [activeItem.id]
+          : [];
+      const isBatch = selectedIds.length > 1;
+
+      switch (e.key) {
+        case "ArrowRight":
+          e.preventDefault();
+          goRelative(1);
+          break;
+        case "ArrowLeft":
+          e.preventDefault();
+          goRelative(-1);
+          break;
+        case "p":
+        case "P":
+        case "1":
+          if (actionTargetIds.length > 0) {
+            e.preventDefault();
+            updateItemsStatus(
+              actionTargetIds,
+              "keep",
+              !isBatch && viewMode === "single"
+            );
+          }
+          break;
+        case "x":
+        case "X":
+        case "2":
+          if (actionTargetIds.length > 0) {
+            e.preventDefault();
+            updateItemsStatus(
+              actionTargetIds,
+              "reject",
+              !isBatch && viewMode === "single"
+            );
+          }
+          break;
+        case "u":
+        case "U":
+        case "0":
+          if (actionTargetIds.length > 0) {
+            e.preventDefault();
+            updateItemsStatus(actionTargetIds, "pending", false);
+          }
+          break;
+        case "t":
+        case "T":
+          e.preventDefault();
+          if (!showInspector) setShowInspector(true);
+          setTimeout(() => tagInputRef.current?.focus(), 40);
+          break;
+        case "g":
+        case "G":
+          e.preventDefault();
+          setViewMode((m) => (m === "grid" ? "single" : "grid"));
+          break;
+        case "c":
+        case "C":
+          e.preventDefault();
+          setViewMode((m) => (m === "compare" ? "grid" : "compare"));
+          break;
+        case "z":
+        case "Z":
+          if (viewMode === "single" && activeItem?.media_type === "image") {
+            e.preventDefault();
+            if (scale > 1.05) resetZoom();
+            else applyAnchorZoom(2.2);
+          }
+          break;
+        case " ":
+          if (
+            viewMode === "single" &&
+            activeItem?.media_type === "video" &&
+            videoRef.current
+          ) {
+            e.preventDefault();
+            if (videoRef.current.paused) videoRef.current.play();
+            else videoRef.current.pause();
+          }
+          break;
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    showSettings,
+    showTutorial,
+    tutorialStep,
+    showShortcuts,
+    showExtractModal,
+    extracting,
+    goRelative,
+    activeItem,
+    items,
+    filteredItems,
+    selectedIds,
+    handleCopyFiles,
+    handleUndo,
+    handleRedo,
+    updateItemsStatus,
+    viewMode,
+    showInspector,
+    scale,
+    resetZoom,
+    applyAnchorZoom,
+  ]);
+
+  const handleChooseExtractDir = async () => {
+    const selected = await invoke<string | null>("pick_folder", {
+      title: "选择提取目标文件夹",
+    });
+    if (selected) setExtractDir(selected);
+  };
+
+  const filteredKeepItems = useMemo(
+    () => filteredItems.filter((i) => i.status === "keep"),
+    [filteredItems]
+  );
+
+  const activeScopeInfo = useMemo(() => {
+    if (activeProjectId) {
+      const p = library.projects.find((x) => x.id === activeProjectId);
+      if (p) {
+        return {
+          isProject: true,
+          title: p.name,
+          subtitle: p.note || `${p.folders.length} 个文件夹`,
+        };
+      }
+    }
+    if (activePaths.length === 1) {
+      const n = normPath(activePaths[0]);
+      const h = library.history.find((x) => normPath(x.path) === n);
+      const base = folderBaseName(activePaths[0]);
+      return {
+        isProject: false,
+        title: h?.note?.trim() || base,
+        subtitle: h?.note?.trim() ? base : activePaths[0],
+      };
+    }
+    return null;
+  }, [activeProjectId, activePaths, library]);
+
+  const markTutorialDone = useCallback(() => {
+    try {
+      localStorage.setItem(TUTORIAL_DONE_KEY, "1");
+    } catch {}
+    persistLibrary({ ...libraryRef.current, tutorial_completed: true }, true);
+  }, [persistLibrary]);
+
+  const handleSkipTutorial = useCallback(() => {
+    markTutorialDone();
+    setShowTutorial(false);
+    showToast("已跳过教程，可在右上角「设置」中随时重新打开");
+  }, [markTutorialDone, showToast]);
+
+  const handleLoadSamples = useCallback(
+    async (resetState: boolean, nextStep?: number) => {
+      setSampleLoading(true);
+      try {
+        const sampleDir = await invoke<string>("ensure_tutorial_samples", {
+          resetState,
+        });
+        await loadDirectories([sampleDir], false, null);
+        setViewMode("grid");
+        setShowSidebar(true);
+        setShowInspector(true);
+        if (nextStep !== undefined) {
+          setTutorialStep(nextStep);
+        } else {
+          showToast("已载入自带无版权示例图库（6 组素材）");
+        }
+      } catch (err) {
+        showToast(String(err));
+      } finally {
+        setSampleLoading(false);
+      }
+    },
+    [loadDirectories, showToast]
+  );
+
+  const handleStartTutorial = useCallback(() => {
+    setTutorialStep(0);
+    setShowTutorial(true);
+  }, []);
+
+  const handleTutorialStepChange = useCallback(
+    (nextStep: number) => {
+      setTutorialStep(nextStep);
+      if (nextStep === 1 || nextStep === 2) {
+        setShowSidebar(true);
+        setViewMode("grid");
+      } else if (nextStep === 3) {
+        setShowInspector(true);
+        if (viewMode === "compare") setViewMode("grid");
+      } else if (nextStep === 4) {
+        const sharp =
+          items.find((i) => i.base_name.includes("02_建筑网格")) ?? items[0];
+        if (sharp) {
+          setSelectedId(sharp.id);
+          setSelectedIds([sharp.id]);
+        }
+        setViewMode("single");
+        resetZoom();
+      } else if (nextStep === 5) {
+        const sharp = items.find((i) => i.base_name.includes("02_建筑网格"));
+        const blur = items.find((i) => i.base_name.includes("03_建筑网格"));
+        if (sharp && blur) {
+          setSelectedId(sharp.id);
+          setSelectedIds([sharp.id, blur.id]);
+        } else if (filteredItems.length >= 2) {
+          setSelectedId(filteredItems[0].id);
+          setSelectedIds([filteredItems[0].id, filteredItems[1].id]);
+        }
+        setViewMode("compare");
+      } else if (nextStep === 6) {
+        setShowInspector(true);
+        const target =
+          items.find((i) => i.base_name.includes("06_标准色彩")) ??
+          items.find((i) => i.base_name.includes("01_金色山峦")) ??
+          items[0];
+        if (target) {
+          setSelectedId(target.id);
+          setSelectedIds([target.id]);
+        }
+        setViewMode("single");
+        resetZoom();
+      } else if (nextStep === 7) {
+        setShowInspector(true);
+      }
+    },
+    [items, filteredItems, viewMode, resetZoom]
+  );
+
+  const handleFinishTutorialKeep = useCallback(() => {
+    markTutorialDone();
+    setShowTutorial(false);
+    showToast("新手教程已完成！可继续使用例图练习或打开本地文件夹");
+  }, [markTutorialDone, showToast]);
+
+  const handleFinishTutorialClear = useCallback(() => {
+    markTutorialDone();
+    setShowTutorial(false);
+    setActivePaths([]);
+    setActiveProjectId(null);
+    setItems([]);
+    setSelectedId(null);
+    setSelectedIds([]);
+    setErrorMsg("");
+    showToast("新手教程已完成！选择或拖入文件夹即可开始审片");
+  }, [markTutorialDone, showToast]);
+
+  const tutorialLiveStatus: TutorialLiveStatus = useMemo(
+    () => ({
+      multiSelected: selectedIds.length >= 2,
+      hasMarked: stats.keep + stats.reject > 0,
+      hasTagged: allTags.length > 0,
+      isZoomed: scale > 1.05,
+    }),
+    [selectedIds.length, stats.keep, stats.reject, allTags.length, scale]
+  );
+
+  const handleRunExtract = async () => {
+    const targets =
+      extractScope === "keep_all"
+        ? items.filter((i) => i.status === "keep")
+        : extractScope === "filtered_keep"
+        ? filteredKeepItems
+        : filteredItems;
+    if (targets.length === 0 || !extractDir) return;
+    setExtracting(true);
+    setExtractProgress(null);
+    setExtractResult(null);
+    try {
+      const res = await invoke<ExtractResult>("extract_kept_files", {
+        items: targets.map((k) => ({
+          root_dir: k.root_dir || rootDir,
+          dir_path: k.dir_path,
+          jpg_path: k.jpg_path,
+          raw_path: k.raw_path,
+          video_path: k.video_path,
+          tags: k.tags,
+        })),
+        rootDir,
+        targetDir: extractDir,
+        mode: extractMode,
+        rawOption,
+        folderLayout,
+      });
+      setExtractResult(res);
+      if (extractMode === "move" && activePaths.length > 0) {
+        await loadDirectories(activePaths, recursive, activeProjectId);
+      }
+    } catch (err) {
+      setExtractResult({
+        extracted_images: 0,
+        extracted_raws: 0,
+        extracted_videos: 0,
+        cancelled: false,
+        errors: [String(err)],
+      });
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const handleCancelExtract = () => {
+    invoke("cancel_extract").catch(() => {});
+  };
+
+  const activePreviewSrc = activeItem ? resolvePreviewSrc(activeItem) : null;
+  const isZoomed = scale > 1.05;
+  const isBatchSelected = selectedIds.length > 1;
+  const actionTargetIds = isBatchSelected
+    ? selectedIds
+    : activeItem
+    ? [activeItem.id]
+    : [];
+
+  useEffect(() => {
+    setVideoUnsupported(false);
+    if (viewMode === "single" && activePreviewSrc) {
+      setImgLoaded(
+        Boolean(imgRef.current?.complete && imgRef.current?.naturalWidth > 0)
+      );
+    }
+  }, [viewMode, activePreviewSrc, activeItem?.id]);
+
+  return (
+    <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-[var(--cds-surface-0)] text-[var(--cds-text-primary)]">
+      {/* Drag-and-Drop Overlay */}
+      {isDragOver && (
+        <div
+          className="fixed inset-0 z-50 bg-[#c6613f]/10 backdrop-blur-[2px] flex items-center justify-center pointer-events-none"
+          style={{
+            boxShadow:
+              "inset 0 0 32px -2px rgba(217, 119, 87, 0.3), inset 0 0 0 3px #d97757",
+          }}
+        >
+          <div className="liquid-glass px-6 py-4 rounded-2xl flex items-center gap-3 text-sm font-medium text-[var(--cds-text-primary)]">
+            <FolderOpen className="w-5 h-5 text-[#c6613f]" />
+            <span>松开鼠标导入文件夹或素材</span>
+          </div>
+        </div>
+      )}
+
+      {/* Unified macOS-style Top Toolbar */}
+      <header className="h-12 shrink-0 border-b border-[var(--cds-alpha-2)] bg-[var(--cds-surface-0)]/95 backdrop-blur-md px-3.5 flex items-center justify-between gap-2.5 z-30">
+        {/* Left: Sidebar toggle + Folder picker */}
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            aria-label="切换左侧边栏"
+            onClick={() => setShowSidebar((s) => !s)}
+            className={`cds-press w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer ${
+              showSidebar
+                ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
+                : "text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)]"
+            }`}
+          >
+            <PanelLeft className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenFolder}
+            style={{ boxShadow: "var(--cds-panel-shadow)" }}
+            className="cds-press h-8 px-3 rounded-lg bg-[var(--cds-surface-2)] hover:bg-[var(--cds-alpha-1)] flex items-center gap-1.5 text-xs font-medium text-[var(--cds-text-primary)] cursor-pointer shrink-0"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-[#c6613f]" />
+            打开文件夹
+          </button>
+
+          <div className="shrink-0 pl-0.5">
+            <ToggleSwitch
+              checked={recursive}
+              onChange={(next) => {
+                setRecursive(next);
+                if (activePaths.length > 0) {
+                  loadDirectories(activePaths, next, activeProjectId);
+                }
+              }}
+              label="含子目录"
+            />
+          </div>
+
+          {activeScopeInfo && (
+            <div
+              className="hidden xl:flex items-center gap-1.5 px-2.5 h-7 rounded-full bg-[var(--cds-alpha-1)] border border-[var(--cds-alpha-2)] max-w-[190px]"
+              title={`${activeScopeInfo.title} · ${activeScopeInfo.subtitle}`}
+            >
+              {activeScopeInfo.isProject && (
+                <FolderKanban className="w-3 h-3 text-[#c6613f] shrink-0" />
+              )}
+              <span className="text-[11px] font-medium text-[var(--cds-text-primary)] truncate">
+                {activeScopeInfo.title}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Center: View Mode SegmentedControl + Sort + Search */}
+        <div className="flex items-center gap-2 min-w-0 flex-1 justify-center">
+          <SegmentedControl<ViewMode>
+            ariaLabel="视图模式切换"
+            value={viewMode}
+            onChange={setViewMode}
+            className="w-[228px] shrink-0"
+            tabs={[
+              { id: "grid", label: "网格相册" },
+              { id: "single", label: "大图精审" },
+              { id: "compare", label: "并排对比" },
+            ]}
+          />
+
+          <div className="flex items-center h-8 rounded-full bg-[var(--cds-surface-2)] border border-[var(--cds-alpha-2)] px-1.5 gap-1 shrink-0">
+            <select
+              aria-label="排序依据"
+              value={sortKey}
+              onChange={(e) => setSortKey(e.target.value as SortKey)}
+              className="bg-transparent text-xs text-[var(--cds-text-secondary)] outline-none cursor-pointer pl-1"
+            >
+              <option value="name">名称</option>
+              <option value="modified">时间</option>
+              <option value="size">大小</option>
+            </select>
+            <button
+              type="button"
+              aria-label="切换升序降序"
+              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+              className="cds-press w-6 h-6 rounded-full hover:bg-[var(--cds-alpha-1)] flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              title={sortDir === "asc" ? "当前升序" : "当前降序"}
+            >
+              <ArrowDownUp className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div className="relative flex-1 min-w-[120px] max-w-[196px]">
+            <Search className="w-3.5 h-3.5 text-[var(--cds-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜文件名 / 标签 / 描述…"
+              className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--cds-surface-2)] border border-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] outline-none focus:border-[#c6613f]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Undo/Redo + Shortcuts + Theme + Inspector + Primary CTA */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              aria-label="撤销"
+              disabled={undoStack.length === 0}
+              onClick={handleUndo}
+              title="撤销 (Ctrl+Z)"
+              className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="重做"
+              disabled={redoStack.length === 0}
+              onClick={handleRedo}
+              title="重做 (Ctrl+Shift+Z)"
+              className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            aria-label="快捷键速查"
+            onClick={() => setShowShortcuts(true)}
+            title="快捷键速查 (?)"
+            className="cds-press w-8 h-8 rounded-xl flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            aria-label="软件设置"
+            onClick={() => setShowSettings(true)}
+            title="软件设置与新手教程"
+            className={`cds-press w-8 h-8 rounded-xl flex items-center justify-center cursor-pointer ${
+              showSettings
+                ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
+                : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)]"
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            aria-label="切换浅色/深色外观"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            className="cds-press w-8 h-8 rounded-xl flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
+            title={theme === "dark" ? "切换暖纸白浅色" : "切换暗黑模式"}
+          >
+            {theme === "dark" ? (
+              <Sun className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            aria-label="切换右侧属性检查器"
+            onClick={() => setShowInspector((s) => !s)}
+            className={`cds-press w-8 h-8 rounded-xl flex items-center justify-center cursor-pointer ${
+              showInspector
+                ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
+                : "text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)]"
+            }`}
+          >
+            <PanelRight className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            data-tour="extract-btn"
+            disabled={stats.keep === 0 && filteredItems.length === 0}
+            onClick={() => {
+              setExtractResult(null);
+              setExtractProgress(null);
+              if (stats.keep === 0 && filteredItems.length > 0) {
+                setExtractScope("filtered_all");
+              } else {
+                setExtractScope("keep_all");
+              }
+              setShowExtractModal(true);
+            }}
+            className="cds-press h-8 px-3.5 rounded-xl bg-[#c6613f] hover:bg-[#d97757] disabled:bg-[var(--cds-alpha-1)] disabled:text-[var(--cds-text-muted)] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer ml-0.5"
+          >
+            <FolderOutput className="w-3.5 h-3.5" />
+            提取文件 ({stats.keep})
+          </button>
+        </div>
+      </header>
+
+      {/* Razor-thin Global Review Progress Bar */}
+      {stats.total > 0 && (
+        <div
+          className="h-[2px] w-full bg-[var(--cds-alpha-1)] flex shrink-0"
+          title={`已审核 ${stats.keep + stats.reject} / ${stats.total}（保留 ${stats.keep} · 去除 ${stats.reject}）`}
+        >
+          <div
+            className="h-full bg-emerald-500 transition-all duration-200"
+            style={{ width: `${(stats.keep / stats.total) * 100}%` }}
+          />
+          <div
+            className="h-full bg-rose-500/80 transition-all duration-200"
+            style={{ width: `${(stats.reject / stats.total) * 100}%` }}
+          />
+        </div>
+      )}
+
+      {/* Main 3-Column Split View */}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* Left Sidebar */}
+        {showSidebar && (
+          <Sidebar
+            typeFilter={typeFilter}
+            setTypeFilter={setTypeFilter}
+            statusFilter={statusFilter}
+            setStatusFilter={setStatusFilter}
+            tagFilter={tagFilter}
+            setTagFilter={setTagFilter}
+            stats={stats}
+            allTags={allTags}
+            cacheStats={cacheStats}
+            onClearCache={handleClearCache}
+            activePaths={activePaths}
+            activeProjectId={activeProjectId}
+            projects={library.projects}
+            history={library.history}
+            onOpenFolder={(p) => loadDirectory(p, recursive)}
+            onOpenProject={handleOpenProject}
+            onCreateProject={handleCreateProject}
+            onUpdateProjectMeta={handleUpdateProjectMeta}
+            onDeleteProject={handleDeleteProject}
+            onAddFolderToProject={handleAddFolderToProject}
+            onUpdateProjectFolderNote={handleUpdateProjectFolderNote}
+            onRemoveFolderFromProject={handleRemoveFolderFromProject}
+            onUpdateHistoryNote={handleUpdateHistoryNote}
+            onRemoveHistoryEntry={handleRemoveHistoryEntry}
+          />
+        )}
+
+        {/* Center Stage */}
+        <div
+          data-tour="stage"
+          className="flex-1 h-full flex flex-col min-w-0 relative"
+        >
+          {loading ? (
+            <div className="flex-1 flex items-center justify-center p-6 bg-[var(--cds-surface-1)]">
+              <div className="liquid-glass w-80 rounded-2xl p-6 flex flex-col items-center gap-3.5">
+                <div className="w-10 h-10 rounded-full border-2 border-[var(--cds-alpha-2)] border-t-[#c6613f] animate-spin" />
+                <div className="text-xs font-medium text-[var(--cds-text-primary)]">
+                  正在扫描文件夹并加载预览…
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-[var(--cds-alpha-1)] overflow-hidden">
+                  <div className="w-1/3 h-full rounded-full bg-[#c6613f] cds-progress-bar" />
+                </div>
+              </div>
+            </div>
+          ) : errorMsg ? (
+            <div className="flex-1 flex items-center justify-center text-sm text-rose-500">
+              {errorMsg}
+            </div>
+          ) : items.length === 0 ? (
+            /* Welcome Card */
+            <div className="flex-1 flex items-center justify-center p-6">
+              <div className="w-full max-w-md rounded-2xl border border-[var(--cds-alpha-2)] bg-[var(--cds-surface-2)] p-7 shadow-lg text-center space-y-5">
+                <div className="w-12 h-12 mx-auto rounded-2xl bg-[#c6613f]/15 border border-[#c6613f]/30 flex items-center justify-center">
+                  <Sparkles className="w-6 h-6 text-[#c6613f]" />
+                </div>
+                <div className="space-y-1.5">
+                  <h1 className="text-lg font-semibold text-[var(--cds-text-primary)]">
+                    Image Select 极速审片台
+                  </h1>
+                  <p className="text-xs text-[var(--cds-text-secondary)] leading-relaxed">
+                    支持照片（JPG + RAW 自动成对）与视频混审、标签/EXIF/直方图检索、并排对比，以及一键提取保留文件。
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={handleOpenFolder}
+                    className="cds-press w-full h-10 rounded-xl bg-[#c6613f] hover:bg-[#d97757] text-sm font-medium text-white flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    选择或拖入文件夹
+                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={handleStartTutorial}
+                      className="cds-press flex-1 h-8 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 text-[#c6613f]" />
+                      手把手新手教程
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sampleLoading}
+                      onClick={() => handleLoadSamples(false)}
+                      className="cds-press flex-1 h-8 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#c6613f]" />
+                      {sampleLoading ? "载入中…" : "载入自带例图库"}
+                    </button>
+                  </div>
+                </div>
+
+                {library.projects.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--cds-alpha-2)] text-left space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--cds-text-muted)]">
+                      <FolderKanban className="w-3 h-3 text-[#c6613f]" />
+                      <span>我的项目</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {library.projects.slice(0, 6).map((proj) => (
+                        <button
+                          key={proj.id}
+                          type="button"
+                          onClick={() => handleOpenProject(proj.id)}
+                          title={proj.note || proj.name}
+                          className="cds-press px-2.5 h-7 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-primary)] flex items-center gap-1.5 cursor-pointer max-w-full"
+                        >
+                          <FolderKanban className="w-3 h-3 text-amber-500 shrink-0" />
+                          <span className="truncate">{proj.name}</span>
+                          <span className="text-[10px] text-[var(--cds-text-muted)] shrink-0">
+                            ({proj.folders.length})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {library.history.length > 0 && (
+                  <div className="pt-2 border-t border-[var(--cds-alpha-2)] text-left space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--cds-text-muted)]">
+                      <Clock className="w-3 h-3" />
+                      <span>最近审片记录</span>
+                    </div>
+                    <div className="space-y-1">
+                      {library.history.slice(0, 5).map((entry) => {
+                        const base = folderBaseName(entry.path);
+                        return (
+                          <button
+                            key={entry.path}
+                            type="button"
+                            onClick={() => loadDirectory(entry.path, recursive)}
+                            title={entry.path}
+                            className="cds-press w-full px-2.5 h-7.5 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-left text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <span className="truncate">
+                              {entry.note.trim() ? `${entry.note} (${base})` : base}
+                            </span>
+                            {entry.total > 0 && (
+                              <span className="text-[10px] tabular-nums text-[var(--cds-text-muted)] shrink-0">
+                                {entry.reviewed}/{entry.total} · ✓{entry.kept}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-[var(--cds-alpha-2)] flex flex-wrap justify-center gap-1.5 text-[11px] text-[var(--cds-text-muted)]">
+                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                    P / 1 保留
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                    X / 2 去除
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                    T 打标签
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                    C 并排对比
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                    Esc 取消多选
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : filteredItems.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-sm text-[var(--cds-text-muted)]">
+              <span>当前筛选或搜索条件下没有匹配的素材</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setStatusFilter("all");
+                  setTagFilter(null);
+                  setSearchQuery("");
+                }}
+                className="text-xs text-[#c6613f] hover:underline cursor-pointer"
+              >
+                重置全部筛选条件
+              </button>
+            </div>
+          ) : viewMode === "grid" ? (
+            <div className="relative flex-1 min-h-0 flex flex-col">
+              <GridView
+                items={filteredItems}
+                totalCount={items.length}
+                selectedId={activeItem?.id ?? null}
+                selectedIds={selectedIds}
+                cardMinWidth={cardMinWidth}
+                setCardMinWidth={setCardMinWidth}
+                onSelect={handleGridSelect}
+                onSelectAll={() =>
+                  setSelectedIds(filteredItems.map((i) => i.id))
+                }
+                onInvertSelection={() => {
+                  const current = new Set(selectedIds);
+                  setSelectedIds(
+                    filteredItems
+                      .filter((i) => !current.has(i.id))
+                      .map((i) => i.id)
+                  );
+                }}
+                onOpenSingle={(id) => {
+                  setSelectedId(id);
+                  setSelectedIds([id]);
+                  setViewMode("single");
+                  resetZoom();
+                }}
+                onSetStatus={(id, status) =>
+                  updateItemsStatus([id], status, false)
+                }
+                onContextMenu={handleOpenContextMenu}
+              />
+
+              {isBatchSelected && (
+                <div className="liquid-glass-clear absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 h-10 rounded-full">
+                  <span className="text-xs font-medium text-[var(--cds-text-primary)] pr-1.5 border-r border-[var(--cds-alpha-2)] tabular-nums">
+                    已选 {selectedIds.length} 项
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateItemsStatus(actionTargetIds, "keep", false)
+                    }
+                    className="cds-press h-7 px-3 rounded-full text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" /> 保留 (P)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateItemsStatus(actionTargetIds, "pending", false)
+                    }
+                    className="cds-press h-7 px-2.5 rounded-full text-xs bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" /> 重置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateItemsStatus(actionTargetIds, "reject", false)
+                    }
+                    className="cds-press h-7 px-3 rounded-full text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" /> 去除 (X)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("compare")}
+                    className="cds-press h-7 px-2.5 rounded-full text-xs bg-[#c6613f]/15 hover:bg-[#c6613f]/25 text-[#c6613f] font-medium cursor-pointer"
+                  >
+                    对比 (C)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedIds(activeItem ? [activeItem.id] : [])
+                    }
+                    className="cds-press h-7 px-2 rounded-full text-xs text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                  >
+                    取消 (Esc)
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : viewMode === "compare" ? (
+            <CompareView
+              items={compareItems}
+              resolvePreviewSrc={resolvePreviewSrc}
+              onSetStatus={(id, status) =>
+                updateItemsStatus([id], status, false)
+              }
+              onOpenSingle={(id) => {
+                setSelectedId(id);
+                setSelectedIds([id]);
+                setViewMode("single");
+                resetZoom();
+              }}
+            />
+          ) : (
+            /* Single Lightbox View */
+            <>
+              <main
+                ref={viewportRef}
+                onContextMenu={(e) => {
+                  if (activeItem) handleOpenContextMenu(activeItem, e);
+                }}
+                className="flex-1 relative flex items-center justify-center bg-[var(--cds-surface-canvas)] overflow-hidden"
+              >
+                {activeItem && (
+                  <>
+                    {/* Top-left Metadata Pill */}
+                    <div className="liquid-glass-clear absolute top-3.5 left-4 z-10 flex items-center gap-2 px-3 h-8 rounded-full text-xs">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium ${
+                          activeItem.status === "keep"
+                            ? "bg-emerald-500/20 text-emerald-500 border border-emerald-500/35"
+                            : activeItem.status === "reject"
+                            ? "bg-rose-500/20 text-rose-500 border border-rose-500/35"
+                            : "bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)]"
+                        }`}
+                      >
+                        {activeItem.status === "keep" ? (
+                          <Check className="w-3 h-3" />
+                        ) : activeItem.status === "reject" ? (
+                          <X className="w-3 h-3" />
+                        ) : null}
+                        {activeItem.status === "keep"
+                          ? "保留"
+                          : activeItem.status === "reject"
+                          ? "去除"
+                          : "未审"}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)] font-mono text-[11px]">
+                        {getFormatLabel(activeItem)}
+                      </span>
+                      <span className="text-[var(--cds-text-primary)] font-medium truncate max-w-[200px]">
+                        {activeItem.base_name}
+                      </span>
+                      <span className="text-[var(--cds-text-muted)] tabular-nums">
+                        {formatBytes(activeItem.file_size)}
+                      </span>
+                      <span className="text-[var(--cds-text-muted)] tabular-nums border-l border-[var(--cds-alpha-2)] pl-2">
+                        {activeIndex + 1} / {filteredItems.length}
+                      </span>
+                    </div>
+
+                    {/* Top-right Zoom Button */}
+                    {activeItem.media_type === "image" && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isZoomed ? resetZoom() : applyAnchorZoom(2.2)
+                        }
+                        className="liquid-glass-clear cds-press absolute top-3.5 right-4 z-10 flex items-center gap-1.5 px-3 h-8 rounded-full text-xs text-[var(--cds-text-primary)] cursor-pointer"
+                      >
+                        {isZoomed ? (
+                          <>
+                            <ZoomOut className="w-3.5 h-3.5" />
+                            <span className="tabular-nums">
+                              {Math.round(scale * 100)}% (Z)
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <ZoomIn className="w-3.5 h-3.5" />
+                            <span>放大 (Z)</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+
+                    {/* Media Content */}
+                    {activeItem.media_type === "video" ? (
+                      activePreviewSrc ? (
+                        <div className="relative flex flex-col items-center justify-center max-h-[calc(100%-72px)] max-w-[92%]">
+                          <video
+                            ref={videoRef}
+                            key={activeItem.id}
+                            src={activePreviewSrc}
+                            controls
+                            autoPlay
+                            onLoadedMetadata={(e) => {
+                              if (e.currentTarget.videoWidth === 0) {
+                                setVideoUnsupported(true);
+                              }
+                            }}
+                            onError={() => setVideoUnsupported(true)}
+                            className="max-h-full max-w-full rounded-xl shadow-2xl outline-none"
+                          />
+                          {videoUnsupported && (
+                            <div className="liquid-glass mt-3 px-4 py-2.5 rounded-xl flex items-center gap-3 text-xs">
+                              <span className="text-[var(--cds-text-secondary)]">
+                                该视频编码（如 Sony 10-bit 4:2:2 XAVC S）不被系统 WebView 解码支持
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (activeItem.video_path) {
+                                    invoke("open_with_default_app", {
+                                      path: activeItem.video_path,
+                                    }).catch(() => {});
+                                  }
+                                }}
+                                className="cds-press h-7 px-3 rounded-lg bg-[#c6613f] hover:bg-[#d97757] text-white font-medium cursor-pointer shrink-0"
+                              >
+                                用系统默认播放器打开
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[var(--cds-text-muted)] text-sm">
+                          无法加载视频
+                        </div>
+                      )
+                    ) : activePreviewSrc ? (
+                      <div
+                        className={`w-full h-full flex items-center justify-center overflow-hidden ${
+                          isZoomed
+                            ? isDragging
+                              ? "cursor-grabbing"
+                              : "cursor-grab"
+                            : "cursor-zoom-in"
+                        }`}
+                        onWheel={(e) => {
+                          e.preventDefault();
+                          const factor = Math.exp(-e.deltaY * 0.0025);
+                          applyAnchorZoom(scale * factor, e.clientX, e.clientY);
+                        }}
+                        onMouseDown={(e) => {
+                          if (!isZoomed) return;
+                          dragRef.current = {
+                            active: true,
+                            moved: false,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            origX: pan.x,
+                            origY: pan.y,
+                          };
+                          setIsDragging(true);
+                        }}
+                        onMouseMove={(e) => {
+                          if (!dragRef.current.active) return;
+                          const dx = e.clientX - dragRef.current.startX;
+                          const dy = e.clientY - dragRef.current.startY;
+                          if (
+                            !dragRef.current.moved &&
+                            Math.hypot(dx, dy) < DRAG_DEADZONE
+                          ) {
+                            return;
+                          }
+                          dragRef.current.moved = true;
+                          setPan(
+                            clampPanForScale(
+                              dragRef.current.origX + dx,
+                              dragRef.current.origY + dy,
+                              scale
+                            )
+                          );
+                        }}
+                        onMouseUp={() => {
+                          dragRef.current.active = false;
+                          setIsDragging(false);
+                        }}
+                        onMouseLeave={() => {
+                          dragRef.current.active = false;
+                          setIsDragging(false);
+                        }}
+                        onDoubleClick={(e) => {
+                          if (isZoomed) resetZoom();
+                          else applyAnchorZoom(2.4, e.clientX, e.clientY);
+                        }}
+                      >
+                        {!imgLoaded && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none">
+                            <Loader2 className="w-6 h-6 text-[#c6613f] animate-spin" />
+                            <span className="text-xs text-[var(--cds-text-muted)]">
+                              正在加载高清预览…
+                            </span>
+                          </div>
+                        )}
+                        <img
+                          ref={imgRef}
+                          src={activePreviewSrc}
+                          alt={activeItem.base_name}
+                          draggable={false}
+                          onLoad={() => setImgLoaded(true)}
+                          onError={() => setImgLoaded(true)}
+                          style={{
+                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+                            transition: isDragging
+                              ? "none"
+                              : "transform 160ms var(--cds-ease-swift)",
+                          }}
+                          className="max-h-[calc(100%-72px)] max-w-[92%] object-contain rounded-sm"
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex flex-col items-center gap-2 text-[var(--cds-text-muted)] text-sm">
+                        <Loader2 className="w-6 h-6 text-[#c6613f] animate-spin" />
+                        <span>正在提取 RAW 内嵌预览图…</span>
+                      </div>
+                    )}
+
+                    {/* Bottom Floating Action Dock */}
+                    <div className="liquid-glass-clear absolute bottom-3.5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2.5 h-10 rounded-full">
+                      <button
+                        type="button"
+                        aria-label="上一张"
+                        onClick={() => goRelative(-1)}
+                        disabled={activeIndex <= 0}
+                        className="cds-press w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+
+                      {isBatchSelected && (
+                        <span className="text-[11px] font-medium text-[#d97757] px-1.5 tabular-nums">
+                          已选 {selectedIds.length} 项
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItemsStatus(
+                            actionTargetIds,
+                            "keep",
+                            !isBatchSelected
+                          )
+                        }
+                        className={`cds-press h-7 px-3 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer ${
+                          !isBatchSelected && activeItem.status === "keep"
+                            ? "bg-emerald-600 text-white"
+                            : "bg-[var(--cds-alpha-1)] hover:bg-emerald-600/20 text-emerald-500"
+                        }`}
+                      >
+                        <Check className="w-3.5 h-3.5" /> 保留 (P)
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItemsStatus(actionTargetIds, "pending", false)
+                        }
+                        className="cds-press h-7 px-2.5 rounded-full text-xs bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" /> 重置
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateItemsStatus(
+                            actionTargetIds,
+                            "reject",
+                            !isBatchSelected
+                          )
+                        }
+                        className={`cds-press h-7 px-3 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer ${
+                          !isBatchSelected && activeItem.status === "reject"
+                            ? "bg-rose-600 text-white"
+                            : "bg-[var(--cds-alpha-1)] hover:bg-rose-600/20 text-rose-500"
+                        }`}
+                      >
+                        <X className="w-3.5 h-3.5" /> 去除 (X)
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label="下一张"
+                        onClick={() => goRelative(1)}
+                        disabled={activeIndex >= filteredItems.length - 1}
+                        className="cds-press w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAutoAdvance((a) => !a)}
+                        title="打标后自动跳下一张"
+                        className={`cds-press h-7 px-2.5 rounded-full text-[11px] border-l border-[var(--cds-alpha-2)] ml-0.5 cursor-pointer ${
+                          autoAdvance
+                            ? "text-[#c6613f] font-medium"
+                            : "text-[var(--cds-text-muted)]"
+                        }`}
+                      >
+                        {autoAdvance ? "自动下一张: 开" : "自动下一张: 关"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </main>
+
+              {/* Bottom Virtualized Filmstrip */}
+              <Filmstrip
+                items={filteredItems}
+                activeId={activeItem?.id ?? null}
+                activeIndex={activeIndex}
+                selectedIds={selectedIds}
+                onSelectItem={(id, e) => {
+                  handleGridSelect(id, e);
+                  if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                    resetZoom();
+                  }
+                }}
+                onContextMenu={handleOpenContextMenu}
+              />
+            </>
+          )}
+        </div>
+
+        {/* Right Inspector Panel */}
+        {showInspector && (
+          <InspectorPanel
+            item={activeItem}
+            selectedItems={items.filter((i) => selectedIds.includes(i.id))}
+            tagInputRef={tagInputRef}
+            suggestedTags={allTags.map((t) => t.name)}
+            xmpSyncEnabled={xmpSyncEnabled}
+            onToggleXmpSync={setXmpSyncEnabled}
+            onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
+            onAddTag={handleAddTag}
+            onRemoveTag={handleRemoveTag}
+            onChangeDescription={handleChangeDescription}
+            onRevealFile={handleRevealFile}
+            onCopyFiles={handleCopyFiles}
+            onClearSelection={() =>
+              setSelectedIds(activeItem ? [activeItem.id] : [])
+            }
+          />
+        )}
+      </div>
+
+      {toastMsg && (
+        <div className="liquid-glass fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 h-9 rounded-full flex items-center text-xs font-medium text-[var(--cds-text-primary)] pointer-events-none">
+          {toastMsg}
+        </div>
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          menu={contextMenu}
+          onClose={() => setContextMenu(null)}
+          onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
+          onOpenSingle={(id) => {
+            setSelectedId(id);
+            setSelectedIds([id]);
+            setViewMode("single");
+            resetZoom();
+          }}
+          onCompare={() => setViewMode("compare")}
+          onCopyFiles={handleCopyFiles}
+          onCopyPath={handleCopyPath}
+          onRevealFile={handleRevealFile}
+        />
+      )}
+
+      {showShortcuts && (
+        <ShortcutsModal onClose={() => setShowShortcuts(false)} />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          theme={theme}
+          setTheme={setTheme}
+          autoAdvance={autoAdvance}
+          setAutoAdvance={setAutoAdvance}
+          xmpSyncEnabled={xmpSyncEnabled}
+          setXmpSyncEnabled={setXmpSyncEnabled}
+          recursive={recursive}
+          onToggleRecursive={(next) => {
+            setRecursive(next);
+            if (activePaths.length > 0) {
+              loadDirectories(activePaths, next, activeProjectId);
+            }
+          }}
+          cacheStats={cacheStats}
+          onClearCache={handleClearCache}
+          onStartTutorial={handleStartTutorial}
+          onLoadSamples={() => handleLoadSamples(true)}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showExtractModal && (
+        <ExtractModal
+          keepCount={stats.keep}
+          filteredKeepCount={filteredKeepItems.length}
+          filteredCount={filteredItems.length}
+          extractScope={extractScope}
+          setExtractScope={setExtractScope}
+          extractDir={extractDir}
+          setExtractDir={setExtractDir}
+          extractMode={extractMode}
+          setExtractMode={setExtractMode}
+          rawOption={rawOption}
+          setRawOption={setRawOption}
+          folderLayout={folderLayout}
+          setFolderLayout={setFolderLayout}
+          extracting={extracting}
+          progress={extractProgress}
+          extractResult={extractResult}
+          onChooseDir={handleChooseExtractDir}
+          onExtract={handleRunExtract}
+          onCancelExtract={handleCancelExtract}
+          onClose={() => setShowExtractModal(false)}
+        />
+      )}
+
+      {showTutorial && (
+        <TutorialOverlay
+          step={tutorialStep}
+          setStep={handleTutorialStepChange}
+          sampleLoading={sampleLoading}
+          hasItems={items.length > 0}
+          liveStatus={tutorialLiveStatus}
+          onLoadSamplesAndNext={() => handleLoadSamples(true, 1)}
+          onFinishKeep={handleFinishTutorialKeep}
+          onFinishClear={handleFinishTutorialClear}
+          onSkip={handleSkipTutorial}
+        />
+      )}
+    </div>
+  );
+}
