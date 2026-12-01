@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN" class="dark" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Image Select — 极速审片</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background-color: #161615;
+        color: #f0efec;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      #startup-splash {
+        height: 100vh;
+        width: 100vw;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background-color: #161615;
+      }
+      .startup-spinner {
+        width: 34px;
+        height: 34px;
+        border-radius: 999px;
+        border: 2.5px solid rgba(255, 255, 255, 0.12);
+        border-top-color: #c6613f;
+        animation: startup-spin 0.75s linear infinite;
+      }
+      .startup-label {
+        font-size: 12px;
+        color: #c3c2b7;
+        letter-spacing: 0.02em;
+      }
+      @keyframes startup-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body class="select-none overflow-hidden antialiased">
+    <div id="root">
+      <div id="startup-splash">
+        <div class="startup-spinner"></div>
+        <div class="startup-label">正在启动 Image Select…</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
