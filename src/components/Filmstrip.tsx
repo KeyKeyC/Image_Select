@@ -1,0 +1,148 @@
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Check, X } from "lucide-react";
+import type { MediaItem } from "../types";
+import { MediaThumb } from "./MediaThumb";
+
+interface FilmstripProps {
+  items: MediaItem[];
+  activeId: string | null;
+  activeIndex: number;
+  selectedIds: string[];
+  onSelectItem: (id: string, e: MouseEvent) => void;
+  onContextMenu: (item: MediaItem, e: MouseEvent) => void;
+}
+
+const ITEM_WIDTH = 96;
+const ITEM_GAP = 10;
+const STRIDE = ITEM_WIDTH + ITEM_GAP;
+const PAD_X = 16;
+const OVERSCAN = 6;
+
+export function Filmstrip({
+  items,
+  activeId,
+  activeIndex,
+  selectedIds,
+  onSelectItem,
+  onContextMenu,
+}: FilmstripProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState<number>(800);
+  const [scrollLeft, setScrollLeft] = useState<number>(0);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = () => setWidth(el.clientWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Auto-center active item smoothly
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || activeIndex < 0) return;
+    const targetLeft =
+      PAD_X + activeIndex * STRIDE - el.clientWidth / 2 + ITEM_WIDTH / 2;
+    el.scrollTo({
+      left: Math.max(0, targetLeft),
+      behavior: "smooth",
+    });
+  }, [activeIndex, activeId]);
+
+  const totalWidth = Math.max(
+    width,
+    PAD_X * 2 + Math.max(0, items.length * STRIDE - ITEM_GAP)
+  );
+
+  const startIdx = Math.max(
+    0,
+    Math.floor((scrollLeft - PAD_X) / STRIDE) - OVERSCAN
+  );
+  const endIdx = Math.min(
+    items.length - 1,
+    Math.ceil((scrollLeft + width - PAD_X) / STRIDE) + OVERSCAN
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const visibleIndices = useMemo(() => {
+    const res: number[] = [];
+    for (let i = startIdx; i <= endIdx; i++) res.push(i);
+    return res;
+  }, [startIdx, endIdx]);
+
+  return (
+    <footer
+      data-tour="filmstrip"
+      className="h-24 shrink-0 border-t border-[var(--cds-alpha-2)] bg-[var(--cds-surface-0)] px-2 py-1"
+    >
+      <div
+        ref={scrollRef}
+        onScroll={(e) => setScrollLeft(e.currentTarget.scrollLeft)}
+        className="filmstrip-fade relative h-full overflow-x-auto overflow-y-hidden"
+      >
+        <div
+          className="relative h-full flex items-center"
+          style={{ width: `${totalWidth}px` }}
+        >
+          {visibleIndices.map((idx) => {
+            const item = items[idx];
+            const isActive = item.id === activeId;
+            const isMultiSelected = selectedSet.has(item.id);
+            const ringClass = isActive
+              ? "cds-selected-ring scale-[1.03]"
+              : isMultiSelected
+              ? "cds-multi-ring"
+              : item.status === "reject"
+              ? "opacity-45 hover:opacity-80 border border-[var(--cds-alpha-2)]"
+              : "border border-[var(--cds-alpha-2)] hover:border-[var(--cds-alpha-3)]";
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={(e) => onSelectItem(item.id, e)}
+                onContextMenu={(e) => onContextMenu(item, e)}
+                style={{
+                  position: "absolute",
+                  left: `${PAD_X + idx * STRIDE}px`,
+                  width: `${ITEM_WIDTH}px`,
+                }}
+                className={`cds-press h-[66px] rounded-lg overflow-hidden bg-[var(--cds-surface-2)] flex flex-col items-center justify-center cursor-pointer ${ringClass}`}
+              >
+                <MediaThumb item={item} />
+
+                <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-black/70 text-[9px] text-white font-mono">
+                  {item.media_type === "video"
+                    ? "VID"
+                    : item.jpg_path && item.raw_path
+                    ? "J+R"
+                    : item.raw_path
+                    ? "RAW"
+                    : "JPG"}
+                </span>
+
+                {item.status !== "pending" && (
+                  <span
+                    className={`absolute bottom-1 right-1 w-4 h-4 rounded-full flex items-center justify-center text-white shadow ${
+                      item.status === "keep" ? "bg-emerald-600" : "bg-rose-600"
+                    }`}
+                  >
+                    {item.status === "keep" ? (
+                      <Check className="w-2.5 h-2.5" />
+                    ) : (
+                      <X className="w-2.5 h-2.5" />
+                    )}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </footer>
+  );
+}
