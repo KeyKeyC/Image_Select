@@ -313,9 +313,18 @@ fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Result<Vec<Med
             modified_ms: i.modified_ms,
         })
         .collect();
-    let _ = db::sync_scanned_items(root, &db_rows);
+    let _ = db::sync_scanned_items(root, &db_rows, &saved_map, recursive);
 
     Ok(items)
+}
+
+fn norm_dedup_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if cfg!(target_os = "windows") {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaItem>, String> {
@@ -328,13 +337,18 @@ fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaI
         if trimmed.is_empty() {
             continue;
         }
-        let norm = trimmed.trim_end_matches(['/', '\\']).to_lowercase();
+        let norm = norm_dedup_key(trimmed);
         if !seen_dirs.insert(norm) {
             continue;
         }
         let items = scan_single_directory_sync(trimmed, recursive)?;
         for item in items {
-            if seen_ids.insert(item.id.to_lowercase()) {
+            let id_key = if cfg!(target_os = "windows") {
+                item.id.to_lowercase()
+            } else {
+                item.id.clone()
+            };
+            if seen_ids.insert(id_key) {
                 merged.push(item);
             }
         }
@@ -505,6 +519,35 @@ fn ensure_raw_preview_sync(raw_path: &str) -> Result<String, String> {
     Ok(cache_file.to_string_lossy().to_string())
 }
 
+fn ensure_video_thumb_sync(path: &str, thumb_dir: &Path, thumb_file: &Path) -> Result<String, String> {
+    if thumb_file.exists() {
+        return Ok(thumb_file.to_string_lossy().to_string());
+    }
+    fs::create_dir_all(thumb_dir).map_err(|e| e.to_string())?;
+    if media::extract_shell_thumbnail(Path::new(path), thumb_file).is_ok() {
+        return Ok(thumb_file.to_string_lossy().to_string());
+    }
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-ss",
+        "00:00:01",
+        "-i",
+        path,
+        "-vframes",
+        "1",
+        "-vf",
+        "scale=420:-1",
+        &thumb_file.to_string_lossy(),
+    ]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+    if cmd.status().map(|s| s.success()).unwrap_or(false) && thumb_file.exists() {
+        return Ok(thumb_file.to_string_lossy().to_string());
+    }
+    Err("无法生成视频缩略图".to_string())
+}
+
 #[tauri::command]
 async fn get_thumbnail(path: String, is_raw: bool, is_video: bool) -> Result<String, String> {
     let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
@@ -525,31 +568,10 @@ async fn get_thumbnail(path: String, is_raw: bool, is_video: bool) -> Result<Str
         fs::create_dir_all(&thumb_dir).map_err(|e| e.to_string())?;
 
         if is_video {
-            if media::extract_shell_thumbnail(Path::new(&path), &thumb_file).is_ok() {
-                return Ok(thumb_file.to_string_lossy().to_string());
-            }
-            let mut cmd = std::process::Command::new("ffmpeg");
-            cmd.args([
-                "-y",
-                "-ss",
-                "00:00:01",
-                "-i",
-                &path,
-                "-vframes",
-                "1",
-                "-vf",
-                "scale=420:-1",
-                &thumb_file.to_string_lossy(),
-            ]);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(0x08000000);
-            if cmd.status().map(|s| s.success()).unwrap_or(false) && thumb_file.exists() {
-                return Ok(thumb_file.to_string_lossy().to_string());
-            }
-            return Err("无法生成视频缩略图".to_string());
+            return ensure_video_thumb_sync(&path, &thumb_dir, &thumb_file);
         }
 
-        // Fast path: Windows Shell WIC subsampled decoder (~7x faster on 25MB+ JPGs & honors EXIF orientation!)
+        // Fast path: Windows Shell WIC / macOS sips subsampled decoder (~7x faster & honors EXIF orientation)
         if !is_raw {
             if media::extract_shell_thumbnail(Path::new(&path), &thumb_file).is_ok() {
                 return Ok(thumb_file.to_string_lossy().to_string());
@@ -562,7 +584,7 @@ async fn get_thumbnail(path: String, is_raw: bool, is_video: bool) -> Result<Str
         }
 
         let source_bytes = if is_raw {
-            // For RAW thumbnails, prefer a medium embedded JPEG (~100KB-1.5MB) if present for speed
+            // For RAW thumbnails, prefer a medium embedded JPEG (~80KB-1.5MB) if present for speed
             let raw_bytes = fs::read(&path).map_err(|e| e.to_string())?;
             if let Some(med) = extract_medium_embedded_jpeg(&raw_bytes) {
                 med.to_vec()
@@ -606,11 +628,14 @@ async fn get_media_details(
         if let Some(vid) = video_path {
             let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
             let thumb_file = thumb_dir.join(format!("v2_{}.jpg", cache_key_for_file(&vid)));
-            let histogram = if thumb_file.exists() {
-                media::compute_histogram_from_path(&thumb_file.to_string_lossy())
+            let thumb_src = if thumb_file.exists() {
+                Some(thumb_file.to_string_lossy().to_string())
             } else {
-                None
+                ensure_video_thumb_sync(&vid, &thumb_dir, &thumb_file).ok()
             };
+            let histogram = thumb_src
+                .as_deref()
+                .and_then(media::compute_histogram_from_path);
             return Ok(media::MediaDetails {
                 exif: media::ExifInfo::default(),
                 histogram,
@@ -647,9 +672,9 @@ async fn get_media_details(
     .map_err(|e| format!("读取媒体信息异常: {}", e))?
 }
 
-/// Scans a RAW binary buffer for a medium embedded JPEG (~80KB-1.5MB) ideal for thumbnails,
-/// falling back to the largest embedded JPEG if no medium one is found.
-fn extract_medium_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
+/// Scans a RAW binary buffer for embedded JPEG streams (SOI FF D8 FF ... EOI FF D9).
+/// When `prefer_medium` is true, prefers a medium stream (~80KB-1.5MB) ideal for thumbnails.
+fn extract_embedded_jpeg(data: &[u8], prefer_medium: bool) -> Option<&[u8]> {
     let mut medium: Option<&[u8]> = None;
     let mut largest: Option<&[u8]> = None;
     let mut i = 0;
@@ -666,7 +691,7 @@ fn extract_medium_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
                         if largest.map_or(true, |b| candidate.len() > b.len()) {
                             largest = Some(candidate);
                         }
-                        if (80_000..=1_500_000).contains(&candidate.len()) {
+                        if prefer_medium && (80_000..=1_500_000).contains(&candidate.len()) {
                             if medium.map_or(true, |m| candidate.len() > m.len()) {
                                 medium = Some(candidate);
                             }
@@ -684,40 +709,19 @@ fn extract_medium_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
         }
     }
 
-    medium.or(largest)
+    if prefer_medium {
+        medium.or(largest)
+    } else {
+        largest
+    }
 }
 
-/// Scans a RAW binary buffer for the largest embedded JPEG stream (SOI FF D8 FF ... EOI FF D9).
+fn extract_medium_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
+    extract_embedded_jpeg(data, true)
+}
+
 fn extract_largest_embedded_jpeg(data: &[u8]) -> Option<&[u8]> {
-    let mut best: Option<&[u8]> = None;
-    let mut i = 0;
-    let len = data.len();
-
-    while i + 3 < len {
-        if let Some(pos) = data[i..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
-            let start = i + pos;
-            if start + 3 < len && matches!(data[start + 3], 0xE0 | 0xE1 | 0xDB | 0xC0 | 0xFE) {
-                if let Some(end_rel) = data[start + 4..].windows(2).position(|w| w == [0xFF, 0xD9]) {
-                    let end = start + 4 + end_rel + 2;
-                    let candidate = &data[start..end];
-                    if candidate.len() >= 30_000 {
-                        if best.map_or(true, |b| candidate.len() > b.len()) {
-                            best = Some(candidate);
-                        }
-                    }
-                    i = end;
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            i = start + 3;
-        } else {
-            break;
-        }
-    }
-
-    best
+    extract_embedded_jpeg(data, false)
 }
 
 fn unique_dest_path(dest_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
@@ -1677,6 +1681,94 @@ mod tests {
         assert_eq!(exif.iso.as_deref(), Some("ISO 100"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_db_prunes_deleted_files_and_exif_orientation_dims() {
+        let base = std::env::temp_dir().join("image_select_prune_exif_test");
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        // Build a 40x20 JPEG with EXIF Orientation = 6 (90 deg CW -> visual 20 x 40)
+        let img = image::DynamicImage::new_rgb8(40, 20);
+        let mut raw_jpg = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut raw_jpg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let app1_exif: [u8; 36] = [
+            0xFF, 0xE1, 0x00, 0x22, // APP1 length 34
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // TIFF LE IFD0 @ 8
+            0x01, 0x00, // 1 entry
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, // Orientation = 6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let mut rotated_jpg = Vec::with_capacity(raw_jpg.len() + app1_exif.len());
+        rotated_jpg.extend_from_slice(&raw_jpg[..2]);
+        rotated_jpg.extend_from_slice(&app1_exif);
+        rotated_jpg.extend_from_slice(&raw_jpg[2..]);
+
+        let rot_path = base.join("ROT.JPG");
+        let keep_path = base.join("KEEP.JPG");
+        let sub_path = sub.join("NESTED.JPG");
+        fs::write(&rot_path, &rotated_jpg).unwrap();
+        fs::write(&keep_path, &raw_jpg).unwrap();
+        fs::write(&sub_path, &raw_jpg).unwrap();
+
+        let exif = media::read_exif_info(rot_path.to_str().unwrap());
+        assert_eq!(exif.dimensions.as_deref(), Some("20 × 40"));
+
+        // Initial recursive scan populates root + sub items in DB
+        let rec_items = scan_folders_sync(&[base.to_string_lossy().to_string()], true).unwrap();
+        assert_eq!(rec_items.len(), 3);
+        let rot_item = rec_items.iter().find(|i| i.base_name == "ROT").unwrap();
+        let sub_item = rec_items.iter().find(|i| i.base_name == "NESTED").unwrap();
+        db::save_changes(
+            &base,
+            &[
+                db::ItemChange {
+                    id: rot_item.id.clone(),
+                    dir_path: rot_item.dir_path.clone(),
+                    base_name: rot_item.base_name.clone(),
+                    media_type: rot_item.media_type.clone(),
+                    jpg_path: rot_item.jpg_path.clone(),
+                    raw_path: rot_item.raw_path.clone(),
+                    video_path: rot_item.video_path.clone(),
+                    status: "keep".to_string(),
+                    tags: vec!["测试标签".to_string()],
+                    description: "deleted-soon".to_string(),
+                    modified_ms: rot_item.modified_ms,
+                },
+                db::ItemChange {
+                    id: sub_item.id.clone(),
+                    dir_path: sub_item.dir_path.clone(),
+                    base_name: sub_item.base_name.clone(),
+                    media_type: sub_item.media_type.clone(),
+                    jpg_path: sub_item.jpg_path.clone(),
+                    raw_path: sub_item.raw_path.clone(),
+                    video_path: sub_item.video_path.clone(),
+                    status: "keep".to_string(),
+                    tags: vec![],
+                    description: "nested-stay".to_string(),
+                    modified_ms: sub_item.modified_ms,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Delete ROT.JPG from root, then rescan NON-recursively:
+        // ROT must be pruned from DB & FTS, while NESTED (in subfolder) must NOT be wrongly pruned!
+        fs::remove_file(&rot_path).unwrap();
+        let top_items = scan_folders_sync(&[base.to_string_lossy().to_string()], false).unwrap();
+        assert_eq!(top_items.len(), 1);
+        assert_eq!(top_items[0].base_name, "KEEP");
+
+        let saved = db::load_saved_map(&base).unwrap();
+        assert!(!saved.contains_key(&rot_item.id));
+        assert!(saved.contains_key(&sub_item.id));
+        assert!(db::search_fts(&base, "deleted").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn find_all_embedded_jpegs(data: &[u8]) -> Vec<&[u8]> {

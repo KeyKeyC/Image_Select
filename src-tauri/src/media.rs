@@ -43,17 +43,32 @@ pub fn read_exif_info(path_str: &str) -> ExifInfo {
     let mut info = ExifInfo::default();
     let path = Path::new(path_str);
 
-    if let Ok((w, h)) = image::image_dimensions(path) {
-        info.dimensions = Some(format!("{} × {}", w, h));
-    }
+    let raw_dims = image::image_dimensions(path).ok();
 
     let Ok(file) = File::open(path) else {
+        if let Some((w, h)) = raw_dims {
+            info.dimensions = Some(format!("{} × {}", w, h));
+        }
         return info;
     };
     let mut reader = BufReader::new(file);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        if let Some((w, h)) = raw_dims {
+            info.dimensions = Some(format!("{} × {}", w, h));
+        }
         return info;
     };
+
+    let orientation = exif
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1);
+    let swap_axes = matches!(orientation, 5 | 6 | 7 | 8);
+
+    if let Some((w, h)) = raw_dims {
+        let (dw, dh) = if swap_axes { (h, w) } else { (w, h) };
+        info.dimensions = Some(format!("{} × {}", dw, dh));
+    }
 
     let get_val = |tag: exif::Tag| -> Option<String> {
         exif.get_field(tag, exif::In::PRIMARY)
@@ -87,7 +102,8 @@ pub fn read_exif_info(path_str: &str) -> ExifInfo {
             get_val(exif::Tag::PixelXDimension).map(|s| s.replace(" pixels", "")),
             get_val(exif::Tag::PixelYDimension).map(|s| s.replace(" pixels", "")),
         ) {
-            info.dimensions = Some(format!("{} × {}", w, h));
+            let (dw, dh) = if swap_axes { (h, w) } else { (w, h) };
+            info.dimensions = Some(format!("{} × {}", dw, dh));
         }
     }
 
