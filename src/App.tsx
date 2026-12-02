@@ -50,6 +50,8 @@ import {
   TutorialOverlay,
   type TutorialLiveStatus,
 } from "./components/TutorialOverlay";
+import { clearThumbUrlCache } from "./components/MediaThumb";
+import { MOD_KEY } from "./utils/platform";
 import type {
   CacheStats,
   ExtractProgress,
@@ -70,6 +72,33 @@ import type {
 
 const RECENT_DIRS_KEY = "image_select_recent_dirs";
 const TUTORIAL_DONE_KEY = "image_select_tutorial_done";
+const NAME_COLLATOR = new Intl.Collator("zh-CN", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+function buildChangePayloads(
+  list: MediaItem[],
+  dirtySet: Set<string>,
+  fallbackRootDir: string
+) {
+  return list
+    .filter((i) => dirtySet.has(i.id))
+    .map((i) => ({
+      root_dir: i.root_dir || fallbackRootDir,
+      id: i.id,
+      dir_path: i.dir_path,
+      base_name: i.base_name,
+      media_type: i.media_type,
+      jpg_path: i.jpg_path,
+      raw_path: i.raw_path,
+      video_path: i.video_path,
+      status: i.status,
+      tags: i.tags,
+      description: i.description,
+      modified_ms: i.modified_ms,
+    }));
+}
 
 function normPath(p: string): string {
   return p.replace(/[\\/]+$/, "").toLowerCase();
@@ -212,6 +241,61 @@ export default function App() {
   const saveLibTimerRef = useRef<number | null>(null);
   const dirtyIdsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
+  const latestItemsRef = useRef<MediaItem[]>(items);
+  latestItemsRef.current = items;
+  const saveTargetRef = useRef<{ rootDir: string; syncXmp: boolean }>({
+    rootDir,
+    syncXmp: xmpSyncEnabled,
+  });
+  saveTargetRef.current = { rootDir, syncXmp: xmpSyncEnabled };
+
+  const flushPendingSaves = useCallback(async () => {
+    const dirtySet = new Set(dirtyIdsRef.current);
+    dirtyIdsRef.current.clear();
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (saveLibTimerRef.current) {
+      window.clearTimeout(saveLibTimerRef.current);
+      saveLibTimerRef.current = null;
+      invoke("save_library", { store: libraryRef.current }).catch((err) =>
+        console.error("Failed to flush library:", err)
+      );
+    }
+    if (dirtySet.size > 0) {
+      const { rootDir: targetRoot, syncXmp: targetSyncXmp } =
+        saveTargetRef.current;
+      const changes = buildChangePayloads(
+        latestItemsRef.current,
+        dirtySet,
+        targetRoot
+      );
+      if (changes.length > 0) {
+        try {
+          await invoke("save_item_changes", {
+            dirPath: targetRoot || null,
+            changes,
+            syncXmp: targetSyncXmp,
+          });
+        } catch (err) {
+          console.error("Failed to flush changes:", err);
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onUnload = () => {
+      void flushPendingSaves();
+    };
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
+    };
+  }, [flushPendingSaves]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -233,6 +317,7 @@ export default function App() {
         );
       } else {
         saveLibTimerRef.current = window.setTimeout(() => {
+          saveLibTimerRef.current = null;
           invoke("save_library", { store: libraryRef.current }).catch((err) =>
             console.error("Failed to save library:", err)
           );
@@ -399,18 +484,14 @@ export default function App() {
     return [...list].sort((a, b) => {
       let cmp = 0;
       if (sortKey === "name") {
-        cmp = a.base_name
-          .toLowerCase()
-          .localeCompare(b.base_name.toLowerCase());
+        cmp = NAME_COLLATOR.compare(a.base_name, b.base_name);
       } else if (sortKey === "modified") {
         cmp = a.modified_ms - b.modified_ms;
       } else {
         cmp = a.file_size - b.file_size;
       }
       if (cmp === 0) {
-        cmp = a.base_name
-          .toLowerCase()
-          .localeCompare(b.base_name.toLowerCase());
+        cmp = NAME_COLLATOR.compare(a.base_name, b.base_name);
       }
       return cmp * dirMul;
     });
@@ -433,16 +514,22 @@ export default function App() {
 
   const activeItem = activeIndex >= 0 ? filteredItems[activeIndex] : null;
 
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const selectedItemsList = useMemo(
+    () => items.filter((i) => selectedIdSet.has(i.id)),
+    [items, selectedIdSet]
+  );
+
   const compareItems = useMemo(() => {
     if (selectedIds.length >= 2) {
-      const set = new Set(selectedIds);
-      return filteredItems.filter((i) => set.has(i.id)).slice(0, 4);
+      return filteredItems.filter((i) => selectedIdSet.has(i.id)).slice(0, 4);
     }
     if (activeIndex >= 0 && activeIndex + 1 < filteredItems.length) {
       return [filteredItems[activeIndex], filteredItems[activeIndex + 1]];
     }
     return activeItem ? [activeItem] : [];
-  }, [selectedIds, filteredItems, activeIndex, activeItem]);
+  }, [selectedIds.length, selectedIdSet, filteredItems, activeIndex, activeItem]);
 
   const stats = useMemo(() => {
     let images = 0;
@@ -485,6 +572,8 @@ export default function App() {
   const handleClearCache = useCallback(async () => {
     try {
       await invoke("clear_cache");
+      clearThumbUrlCache();
+      setRawPreviewMap({});
       refreshCacheStats();
       showToast("预览缓存已清理");
     } catch (err) {
@@ -499,6 +588,7 @@ export default function App() {
       projectId: string | null = null,
       focusFile?: string | null
     ) => {
+      await flushPendingSaves();
       const cleaned = Array.from(
         new Set(dirPaths.map((d) => d.trim()).filter(Boolean))
       );
@@ -568,7 +658,7 @@ export default function App() {
         setLoading(false);
       }
     },
-    [resetZoom, refreshCacheStats, syncHistoryProgress]
+    [resetZoom, refreshCacheStats, syncHistoryProgress, flushPendingSaves]
   );
 
   const loadDirectory = useCallback(
@@ -578,7 +668,7 @@ export default function App() {
     [loadDirectories]
   );
 
-  // Native Drag-and-Drop folder/file open
+  // Native Drag-and-Drop folder/file open (supports single or multiple folders)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
@@ -589,18 +679,21 @@ export default function App() {
           setIsDragOver(false);
         } else if (event.payload.type === "drop") {
           setIsDragOver(false);
-          const droppedPath = event.payload.paths?.[0];
-          if (!droppedPath) return;
+          const droppedPaths = event.payload.paths ?? [];
+          if (droppedPaths.length === 0) return;
           try {
-            const target = await invoke<{
-              dir_path: string;
-              focus_file: string | null;
-            }>("resolve_drop_path", { path: droppedPath });
-            await loadDirectory(
-              target.dir_path,
-              recursive,
-              target.focus_file
+            const targets = await Promise.all(
+              droppedPaths.map((p) =>
+                invoke<{ dir_path: string; focus_file: string | null }>(
+                  "resolve_drop_path",
+                  { path: p }
+                )
+              )
             );
+            const dirs = Array.from(new Set(targets.map((t) => t.dir_path)));
+            const focusFile =
+              targets.length === 1 ? targets[0].focus_file : null;
+            await loadDirectories(dirs, recursive, null, focusFile);
           } catch (err) {
             showToast(String(err));
           }
@@ -612,7 +705,7 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [loadDirectory, recursive, showToast]);
+  }, [loadDirectories, recursive, showToast]);
 
   const handleOpenFolder = async () => {
     const selected = await invoke<string | null>("pick_folder", {
@@ -828,6 +921,7 @@ export default function App() {
   const persistChanges = useCallback(
     (nextItems: MediaItem[], changedIds: string[]) => {
       if (activePaths.length === 0 || changedIds.length === 0) return;
+      latestItemsRef.current = nextItems;
       syncHistoryProgress(activePaths, nextItems, false, false);
       for (const id of changedIds) dirtyIdsRef.current.add(id);
 
@@ -835,24 +929,10 @@ export default function App() {
         window.clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(async () => {
+        saveTimerRef.current = null;
         const dirtySet = new Set(dirtyIdsRef.current);
         dirtyIdsRef.current.clear();
-        const changes = nextItems
-          .filter((i) => dirtySet.has(i.id))
-          .map((i) => ({
-            root_dir: i.root_dir || rootDir,
-            id: i.id,
-            dir_path: i.dir_path,
-            base_name: i.base_name,
-            media_type: i.media_type,
-            jpg_path: i.jpg_path,
-            raw_path: i.raw_path,
-            video_path: i.video_path,
-            status: i.status,
-            tags: i.tags,
-            description: i.description,
-            modified_ms: i.modified_ms,
-          }));
+        const changes = buildChangePayloads(nextItems, dirtySet, rootDir);
 
         if (changes.length === 0) return;
         try {
@@ -1139,7 +1219,9 @@ export default function App() {
       if (paths.length === 0) return;
       try {
         await invoke("copy_files_to_clipboard", { paths });
-        showToast(`已复制 ${paths.length} 个文件到剪贴板，可直接 Ctrl+V 粘贴`);
+        showToast(
+          `已复制 ${paths.length} 个文件到剪贴板，可直接 ${MOD_KEY}+V 粘贴`
+        );
       } catch (err) {
         showToast(`复制失败: ${String(err)}`);
       }
@@ -1204,7 +1286,7 @@ export default function App() {
     (item: MediaItem, e: MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      const inSelection = selectedIds.includes(item.id);
+      const inSelection = selectedIdSet.has(item.id);
       const targetIds =
         inSelection && selectedIds.length > 1 ? selectedIds : [item.id];
       if (!inSelection) {
@@ -1302,7 +1384,7 @@ export default function App() {
         return;
       }
 
-      const selectedList = items.filter((i) => selectedIds.includes(i.id));
+      const selectedList = selectedItemsList;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
         const targets =
           selectedList.length > 0 ? selectedList : activeItem ? [activeItem] : [];
@@ -1310,6 +1392,10 @@ export default function App() {
           e.preventDefault();
           handleCopyFiles(targets);
         }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) {
         return;
       }
 
@@ -1411,9 +1497,9 @@ export default function App() {
     extracting,
     goRelative,
     activeItem,
-    items,
     filteredItems,
     selectedIds,
+    selectedItemsList,
     handleCopyFiles,
     handleUndo,
     handleRedo,
@@ -1785,7 +1871,7 @@ export default function App() {
               aria-label="撤销"
               disabled={undoStack.length === 0}
               onClick={handleUndo}
-              title="撤销 (Ctrl+Z)"
+              title={`撤销 (${MOD_KEY}+Z)`}
               className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
             >
               <Undo2 className="w-3.5 h-3.5" />
@@ -1795,7 +1881,7 @@ export default function App() {
               aria-label="重做"
               disabled={redoStack.length === 0}
               onClick={handleRedo}
-              title="重做 (Ctrl+Shift+Z)"
+              title={`重做 (${MOD_KEY}+Shift+Z)`}
               className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
             >
               <Redo2 className="w-3.5 h-3.5" />
@@ -2500,7 +2586,7 @@ export default function App() {
         {showInspector && (
           <InspectorPanel
             item={activeItem}
-            selectedItems={items.filter((i) => selectedIds.includes(i.id))}
+            selectedItems={selectedItemsList}
             tagInputRef={tagInputRef}
             suggestedTags={allTags.map((t) => t.name)}
             xmpSyncEnabled={xmpSyncEnabled}
