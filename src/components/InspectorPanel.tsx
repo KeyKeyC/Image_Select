@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { IS_MAC, MOD_KEY } from "../utils/platform";
 import {
   Camera,
   Check,
@@ -184,7 +185,7 @@ export function InspectorPanel({
             </button>
           </div>
           <p className="text-[11px] text-[var(--cds-text-muted)] leading-relaxed">
-            支持按住 Ctrl / Shift 点击，或直接按 P / U / X 批量筛片
+            支持按住 {MOD_KEY} / Shift 点击，或直接按 P / U / X 批量筛片
           </p>
           <div className="grid grid-cols-3 gap-1.5 pt-0.5">
             <button
@@ -436,7 +437,7 @@ export function InspectorPanel({
           <Copy className="w-3.5 h-3.5" />
           {isBatch
             ? `复制 ${selectedItems.length} 个文件到剪贴板`
-            : "复制文件到剪贴板 (Ctrl+C)"}
+            : `复制文件到剪贴板 (${MOD_KEY}+C)`}
         </button>
 
         {!isBatch && primaryPath && (
@@ -446,9 +447,7 @@ export function InspectorPanel({
             className="cds-press w-full h-8 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] flex items-center justify-center gap-1.5 text-xs text-[var(--cds-text-primary)] cursor-pointer"
           >
             <FolderSearch className="w-3.5 h-3.5" />
-            {typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
-              ? "在访达 (Finder) 中显示"
-              : "在资源管理器中显示"}
+            {IS_MAC ? "在访达 (Finder) 中显示" : "在资源管理器中显示"}
           </button>
         )}
       </div>

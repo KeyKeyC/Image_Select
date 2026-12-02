@@ -7,6 +7,11 @@ import type { MediaItem } from "../types";
 const thumbUrlCache = new Map<string, string>();
 const inflightMap = new Map<string, Promise<string>>();
 
+export function clearThumbUrlCache(): void {
+  thumbUrlCache.clear();
+  inflightMap.clear();
+}
+
 function fetchThumbUrl(
   sourcePath: string,
   isRaw: boolean,

@@ -1,4 +1,5 @@
 import { Keyboard, X } from "lucide-react";
+import { MOD_KEY } from "../utils/platform";
 
 interface ShortcutsModalProps {
   onClose: () => void;
@@ -12,14 +13,14 @@ const GROUPS = [
       { keys: ["X", "2"], desc: "去除当前（或多选）素材" },
       { keys: ["U", "0"], desc: "重置为待审核" },
       { keys: ["T"], desc: "聚焦标签输入框（回车留在本页）" },
-      { keys: ["Ctrl + Z"], desc: "撤销上一步标记/打标" },
-      { keys: ["Ctrl + Shift + Z"], desc: "重做操作" },
+      { keys: [`${MOD_KEY} + Z`], desc: "撤销上一步标记/打标" },
+      { keys: [`${MOD_KEY} + Shift + Z`], desc: "重做操作" },
     ],
   },
   {
     title: "浏览、缩放与对比",
     items: [
-      { keys: ["←", "→"], desc: "切换上一张 / 下一张" },
+      { keys: ["←", "→"], desc: "切换上一张 / 下一张（底栏胶片条可用滚轮左右浏览）" },
       { keys: ["G"], desc: "在网格相册与大图精审间切换" },
       { keys: ["C"], desc: "进入并排同步对比模式" },
       { keys: ["Z", "双击 / 滚轮"], desc: "以光标为中心放大或适应窗口" },
@@ -29,11 +30,11 @@ const GROUPS = [
   {
     title: "多选与快速调用",
     items: [
-      { keys: ["Ctrl + 点击"], desc: "增减多选（网格与胶片条通用）" },
+      { keys: [`${MOD_KEY} + 点击`], desc: "增减多选（网格与胶片条通用）" },
       { keys: ["Shift + 点击"], desc: "连续范围多选" },
-      { keys: ["Ctrl + A"], desc: "全选当前筛选结果" },
+      { keys: [`${MOD_KEY} + A`], desc: "全选当前筛选结果" },
       { keys: ["Esc"], desc: "取消多选 / 复位放大" },
-      { keys: ["Ctrl + C"], desc: "复制选中文件到系统剪贴板" },
+      { keys: [`${MOD_KEY} + C`], desc: "复制选中文件到系统剪贴板" },
     ],
   },
 ];

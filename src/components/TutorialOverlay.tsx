@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { MOD_KEY } from "../utils/platform";
 import {
   BookOpen,
   CheckCircle2,
@@ -48,10 +49,10 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     id: "grid",
     target: '[data-tour="stage"]',
     placement: "bottom-right",
-    title: "网格相册 & Ctrl / Shift 批量多选",
+    title: `网格相册 & ${MOD_KEY} / Shift 批量多选`,
     description:
-      "注意到第一张例图的「J+R」角标了吗？同名的 JPG 与 RAW 已自动合并为 1 个审片单元。在网格中支持拖动左下角滑块调整卡片大小，按住 Ctrl+点击 或 Shift+点击 可一次框选多张图片批量操作。",
-    actionHint: "动手试试：按住 Ctrl 或 Shift 点击任意 2 张示例图卡片。",
+      `注意到第一张例图的「J+R」角标了吗？同名的 JPG 与 RAW 已自动合并为 1 个审片单元。在网格中支持拖动左下角滑块调整卡片大小，按住 ${MOD_KEY}+点击 或 Shift+点击 可一次框选多张图片批量操作。`,
+    actionHint: `动手试试：按住 ${MOD_KEY} 或 Shift 点击任意 2 张示例图卡片。`,
     checkDone: (s) => s.multiSelected,
   },
   {
@@ -60,7 +61,7 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     placement: "left",
     title: "极速三态标记：保留 / 去除 / 待审",
     description:
-      "全键盘流选片无需频频点击鼠标：按 P 或 1 标记「保留」，按 X 或 2 标记「去除」，按 U 或 0 重置为「待审核」。选中多张时按下快捷键或点击批量按钮即可同时生效，并支持 Ctrl+Z 撤销。",
+      `全键盘流选片无需频频点击鼠标：按 P 或 1 标记「保留」，按 X 或 2 标记「去除」，按 U 或 0 重置为「待审核」。选中多张时按下快捷键或点击批量按钮即可同时生效，并支持 ${MOD_KEY}+Z 撤销。`,
     actionHint: "动手试试：按键盘 P（保留）或 X（去除），或点击右侧状态按钮。",
     checkDone: (s) => s.hasMarked,
   },
@@ -68,9 +69,9 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     id: "single-filmstrip",
     target: '[data-tour="filmstrip"]',
     placement: "top",
-    title: "大图精审：光标局部放大 & 胶片条多选",
+    title: "大图精审：光标局部放大 & 胶片条浏览",
     description:
-      "已为您切入大图视图！按 ← / → 切换素材，滚轮或按 Z 键可以光标为中心 100%~500% 放大查验对焦锐度。下方胶片条也支持 Ctrl / Shift 多选，并通过上方浮条一键「保留 / 重置 / 去除」。",
+      `已为您切入大图视图！按 ← / → 切换素材，主画面滚轮或按 Z 键可以光标为中心 100%~500% 放大查验对焦锐度。下方胶片条支持鼠标上下滚轮左右滚动浏览、${MOD_KEY} / Shift 多选，并通过上方浮条一键「保留 / 重置 / 去除」。`,
     actionHint: "动手试试：把鼠标移到画面中心，滚动滚轮或按 Z 键放大细节。",
     checkDone: (s) => s.isZoomed,
   },
@@ -99,7 +100,7 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     placement: "bottom",
     title: "安全提取导出 & 快捷键复制文件",
     description:
-      "审片全过程不会删除原图。点击右上角「提取文件」可安全复制或移动保留项，支持成对 JPG+RAW、按主标签自动建文件夹、或按原目录结构导出。您也可以随时按 Ctrl+C 直接把选中文件复制到剪贴板粘贴进微信或剪辑软件！",
+      `审片全过程不会删除原图。点击右上角「提取文件」可安全复制或移动保留项，支持成对 JPG+RAW、按主标签自动建文件夹、或按原目录结构导出。您也可以随时按 ${MOD_KEY}+C 直接把选中文件复制到剪贴板粘贴进微信或剪辑软件！`,
     actionHint: "提示：后续随时可在右上角「⚙ 设置 → 新手教程」重新打开本指南。",
   },
 ];

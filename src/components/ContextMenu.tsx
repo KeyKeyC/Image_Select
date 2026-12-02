@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { IS_MAC, MOD_KEY } from "../utils/platform";
 import {
   Check,
   Columns2,
@@ -146,7 +147,7 @@ export function ContextMenu({
       {row(
         <Copy className="w-3.5 h-3.5" />,
         isBatch ? `复制 ${menu.targetItems.length} 个文件` : "复制文件",
-        "Ctrl+C",
+        `${MOD_KEY}+C`,
         () => onCopyFiles(menu.targetItems)
       )}
       {!isBatch &&
@@ -161,9 +162,7 @@ export function ContextMenu({
         primaryPath &&
         row(
           <FolderSearch className="w-3.5 h-3.5" />,
-          typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)
-            ? "在访达 (Finder) 中显示"
-            : "在资源管理器中显示",
+          IS_MAC ? "在访达 (Finder) 中显示" : "在资源管理器中显示",
           null,
           () => onRevealFile(primaryPath)
         )}

@@ -74,6 +74,29 @@ export function Filmstrip({
     return res;
   }, [startIdx, endIdx]);
 
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaX) >= Math.abs(e.deltaY) || e.deltaY === 0) {
+        return;
+      }
+      e.preventDefault();
+
+      const dy =
+        e.deltaMode === 1
+          ? e.deltaY * 32
+          : e.deltaMode === 2
+          ? e.deltaY * el.clientWidth
+          : e.deltaY;
+
+      el.scrollLeft += dy * 1.4;
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, []);
+
   return (
     <footer
       data-tour="filmstrip"
