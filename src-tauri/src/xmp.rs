@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct XmpData {
     pub status: Option<String>,
+    pub rating: Option<u8>,
+    pub color_label: Option<String>,
     pub tags: Vec<String>,
     pub description: Option<String>,
 }
@@ -74,11 +76,29 @@ pub fn read_xmp(path: &Path) -> Option<XmpData> {
     };
 
     if let Some(r) = rating {
-        data.status = match r.as_str() {
-            "5" | "4" | "3" => Some("keep".to_string()),
-            "-1" => Some("reject".to_string()),
-            _ => None,
-        };
+        match r.as_str() {
+            "5" | "4" | "3" | "2" | "1" => {
+                if let Ok(num) = r.parse::<u8>() {
+                    data.rating = Some(num);
+                }
+                data.status = Some("keep".to_string());
+            }
+            "-1" => data.status = Some("reject".to_string()),
+            _ => {}
+        }
+    }
+
+    let label = if let Some(idx) = content.find("xmp:Label=\"") {
+        let rest = &content[idx + "xmp:Label=\"".len()..];
+        rest.find('"').map(|end| rest[..end].trim().to_string())
+    } else {
+        extract_between(&content, "<xmp:Label>", "</xmp:Label>").map(|s| s.trim().to_string())
+    };
+    if let Some(lb) = label {
+        let low = lb.to_lowercase();
+        if matches!(low.as_str(), "red" | "yellow" | "green" | "blue" | "purple") {
+            data.color_label = Some(low);
+        }
     }
 
     if let Some(subject_block) = extract_between(&content, "<dc:subject>", "</dc:subject>") {
@@ -95,22 +115,49 @@ pub fn read_xmp(path: &Path) -> Option<XmpData> {
     Some(data)
 }
 
+fn capitalize_color_label(color: &str) -> &'static str {
+    match color.trim().to_lowercase().as_str() {
+        "red" => "Red",
+        "yellow" => "Yellow",
+        "green" => "Green",
+        "blue" => "Blue",
+        "purple" => "Purple",
+        _ => "",
+    }
+}
+
 pub fn write_xmp(
     path: &Path,
     status: &str,
+    rating: u8,
+    color_label: &str,
     tags: &[String],
     description: &str,
 ) -> Result<(), String> {
-    let rating = match status {
-        "keep" => "5",
-        "reject" => "-1",
-        _ => "0",
+    write_xmp_with_meta(path, status, rating, color_label, tags, description, None, None, None)
+}
+
+pub fn write_xmp_with_meta(
+    path: &Path,
+    status: &str,
+    rating: u8,
+    color_label: &str,
+    tags: &[String],
+    description: &str,
+    creator: Option<&str>,
+    rights: Option<&str>,
+    headline: Option<&str>,
+) -> Result<(), String> {
+    let rating_str = if status == "reject" {
+        "-1".to_string()
+    } else if (1..=5).contains(&rating) {
+        rating.to_string()
+    } else if status == "keep" {
+        "5".to_string()
+    } else {
+        "0".to_string()
     };
-    let label = match status {
-        "keep" => "Green",
-        "reject" => "Red",
-        _ => "",
-    };
+    let label = capitalize_color_label(color_label);
 
     let subject_xml = if tags.is_empty() {
         String::new()
@@ -134,6 +181,34 @@ pub fn write_xmp(
         )
     };
 
+    let creator_xml = creator
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            format!(
+                "      <dc:creator>\n        <rdf:Seq>\n          <rdf:li>{}</rdf:li>\n        </rdf:Seq>\n      </dc:creator>\n",
+                escape_xml(s)
+            )
+        })
+        .unwrap_or_default();
+
+    let rights_xml = rights
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            format!(
+                "      <dc:rights>\n        <rdf:Alt>\n          <rdf:li xml:lang=\"x-default\">{}</rdf:li>\n        </rdf:Alt>\n      </dc:rights>\n",
+                escape_xml(s)
+            )
+        })
+        .unwrap_or_default();
+
+    let headline_attr = headline
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" photoshop:Headline=\"{}\"", escape_xml(s)))
+        .unwrap_or_default();
+
     let label_attr = if label.is_empty() {
         String::new()
     } else {
@@ -147,13 +222,14 @@ pub fn write_xmp(
     <rdf:Description rdf:about=\"\"\n\
       xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
       xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
-      xmp:Rating=\"{}\"{}>\n\
-{}{}\
+      xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"\n\
+      xmp:Rating=\"{}\"{}{}>\n\
+{}{}{}{}\
     </rdf:Description>\n\
   </rdf:RDF>\n\
 </x:xmpmeta>\n\
 <?xpacket end=\"w\"?>\n",
-        rating, label_attr, subject_xml, desc_xml
+        rating_str, label_attr, headline_attr, subject_xml, desc_xml, creator_xml, rights_xml
     );
 
     fs::write(path, xml).map_err(|e| format!("写入 XMP 失败: {}", e))

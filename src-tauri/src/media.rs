@@ -28,6 +28,7 @@ pub struct HistogramData {
 pub struct MediaDetails {
     pub exif: ExifInfo,
     pub histogram: Option<HistogramData>,
+    pub focus: Option<crate::focus::FocusOverlayData>,
 }
 
 fn clean_exif_str(s: String) -> Option<String> {
@@ -39,11 +40,13 @@ fn clean_exif_str(s: String) -> Option<String> {
     }
 }
 
-pub fn read_exif_info(path_str: &str) -> ExifInfo {
+fn extract_exif_core(path: &Path, include_dims: bool) -> ExifInfo {
     let mut info = ExifInfo::default();
-    let path = Path::new(path_str);
-
-    let raw_dims = image::image_dimensions(path).ok();
+    let raw_dims = if include_dims {
+        image::image_dimensions(path).ok()
+    } else {
+        None
+    };
 
     let Ok(file) = File::open(path) else {
         if let Some((w, h)) = raw_dims {
@@ -97,7 +100,7 @@ pub fn read_exif_info(path_str: &str) -> ExifInfo {
     info.iso = get_val(exif::Tag::PhotographicSensitivity).map(|v| format!("ISO {}", v));
     info.date_taken = get_val(exif::Tag::DateTimeOriginal);
 
-    if info.dimensions.is_none() {
+    if include_dims && info.dimensions.is_none() {
         if let (Some(w), Some(h)) = (
             get_val(exif::Tag::PixelXDimension).map(|s| s.replace(" pixels", "")),
             get_val(exif::Tag::PixelYDimension).map(|s| s.replace(" pixels", "")),
@@ -108,6 +111,15 @@ pub fn read_exif_info(path_str: &str) -> ExifInfo {
     }
 
     info
+}
+
+pub fn read_exif_info(path_str: &str) -> ExifInfo {
+    extract_exif_core(Path::new(path_str), true)
+}
+
+/// Fast EXIF header-only read (skips decoding full image dimensions) for folder scan indexing.
+pub fn read_exif_header_fast(path_str: &str) -> ExifInfo {
+    extract_exif_core(Path::new(path_str), false)
 }
 
 pub fn apply_exif_orientation(
