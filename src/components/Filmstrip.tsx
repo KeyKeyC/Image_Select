@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Check, X } from "lucide-react";
 import type { MediaItem } from "../types";
+import { getColorLabelMeta } from "../utils/labels";
 import { MediaThumb } from "./MediaThumb";
 
 interface FilmstripProps {
@@ -12,8 +13,8 @@ interface FilmstripProps {
   onContextMenu: (item: MediaItem, e: MouseEvent) => void;
 }
 
-const ITEM_WIDTH = 96;
-const ITEM_GAP = 10;
+const ITEM_WIDTH = 108;
+const ITEM_GAP = 12;
 const STRIDE = ITEM_WIDTH + ITEM_GAP;
 const PAD_X = 16;
 const OVERSCAN = 6;
@@ -99,13 +100,15 @@ export function Filmstrip({
 
   return (
     <footer
+      data-cds="PreviewCard"
       data-tour="filmstrip"
-      className="h-24 shrink-0 border-t border-[var(--cds-alpha-2)] bg-[var(--cds-surface-0)] px-2 py-1"
+      style={{ borderTopWidth: "var(--cds-ring-hairline)" }}
+      className="bg-surface-1 h-[104px] shrink-0 border-t border-[var(--cds-border)] px-2 py-1.5"
     >
       <div
         ref={scrollRef}
         onScroll={(e) => setScrollLeft(e.currentTarget.scrollLeft)}
-        className="filmstrip-fade relative h-full overflow-x-auto overflow-y-hidden"
+        className="cds-scroll-fade-x relative h-full overflow-x-auto overflow-y-hidden"
       >
         <div
           className="relative h-full flex items-center"
@@ -120,8 +123,8 @@ export function Filmstrip({
               : isMultiSelected
               ? "cds-multi-ring"
               : item.status === "reject"
-              ? "opacity-45 hover:opacity-80 border border-[var(--cds-alpha-2)]"
-              : "border border-[var(--cds-alpha-2)] hover:border-[var(--cds-alpha-3)]";
+              ? "opacity-45 hover:opacity-80"
+              : "";
 
             return (
               <button
@@ -133,12 +136,16 @@ export function Filmstrip({
                   position: "absolute",
                   left: `${PAD_X + idx * STRIDE}px`,
                   width: `${ITEM_WIDTH}px`,
+                  boxShadow:
+                    isActive || isMultiSelected
+                      ? undefined
+                      : "var(--cds-panel-shadow)",
                 }}
-                className={`cds-press h-[66px] rounded-lg overflow-hidden bg-[var(--cds-surface-2)] flex flex-col items-center justify-center cursor-pointer ${ringClass}`}
+                className={`cds-press h-[74px] rounded-xl overflow-hidden bg-[var(--cds-surface-2)] flex flex-col items-center justify-center cursor-pointer ${ringClass}`}
               >
                 <MediaThumb item={item} />
 
-                <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-black/70 text-[9px] text-white font-mono">
+                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/72 text-[11px] leading-tight text-white font-mono">
                   {item.media_type === "video"
                     ? "VID"
                     : item.jpg_path && item.raw_path
@@ -148,9 +155,24 @@ export function Filmstrip({
                     : "JPG"}
                 </span>
 
+                {(item.rating > 0 || item.color_label) && (
+                  <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/72">
+                    {getColorLabelMeta(item.color_label) && (
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full ${getColorLabelMeta(item.color_label)!.bgClass}`}
+                      />
+                    )}
+                    {item.rating > 0 && (
+                      <span className="font-mono text-[11.5px] leading-tight text-amber-300 font-medium tabular-nums">
+                        ★{item.rating}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {item.status !== "pending" && (
                   <span
-                    className={`absolute bottom-1 right-1 w-4 h-4 rounded-full flex items-center justify-center text-white shadow ${
+                    className={`absolute bottom-1 right-1 w-4.5 h-4.5 rounded-full flex items-center justify-center text-white shadow ${
                       item.status === "keep" ? "bg-emerald-600" : "bg-rose-600"
                     }`}
                   >

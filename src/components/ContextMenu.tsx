@@ -8,9 +8,12 @@ import {
   Link2,
   Maximize2,
   RotateCcw,
+  Star,
+  Trash2,
   X,
 } from "lucide-react";
-import type { MediaItem, MediaStatus } from "../types";
+import type { ColorLabel, MediaItem, MediaStatus } from "../types";
+import { COLOR_LABELS } from "../utils/labels";
 
 export interface ContextMenuState {
   x: number;
@@ -24,6 +27,9 @@ interface ContextMenuProps {
   menu: ContextMenuState;
   onClose: () => void;
   onSetStatus: (ids: string[], status: MediaStatus) => void;
+  onSetRating: (ids: string[], rating: number) => void;
+  onSetColorLabel: (ids: string[], color: ColorLabel) => void;
+  onTrashItems: (items: MediaItem[]) => void;
   onOpenSingle: (id: string) => void;
   onCompare: () => void;
   onCopyFiles: (items: MediaItem[]) => void;
@@ -35,6 +41,9 @@ export function ContextMenu({
   menu,
   onClose,
   onSetStatus,
+  onSetRating,
+  onSetColorLabel,
+  onTrashItems,
   onOpenSingle,
   onCompare,
   onCopyFiles,
@@ -58,8 +67,8 @@ export function ContextMenu({
     };
   }, [onClose]);
 
-  const left = Math.min(menu.x, window.innerWidth - 228);
-  const top = Math.min(menu.y, window.innerHeight - 310);
+  const left = Math.min(menu.x, window.innerWidth - 268);
+  const top = Math.min(menu.y, window.innerHeight - 440);
   const isBatch = menu.targetIds.length > 1;
   const primaryPath =
     menu.item.jpg_path || menu.item.raw_path || menu.item.video_path || "";
@@ -78,14 +87,14 @@ export function ContextMenu({
         onClick();
         onClose();
       }}
-      className={`w-full h-8 px-2.5 rounded-lg flex items-center justify-between text-xs hover:bg-[var(--cds-alpha-2)] cursor-pointer transition-colors ${toneClass}`}
+      className={`w-full h-9 px-3 rounded-lg flex items-center justify-between text-[13.5px] hover:bg-[var(--cds-alpha-2)] cursor-pointer transition-colors ${toneClass}`}
     >
-      <span className="flex items-center gap-2 truncate">
+      <span className="flex items-center gap-2.5 truncate">
         {icon}
         <span className="truncate">{label}</span>
       </span>
       {shortcut && (
-        <span className="text-[10px] text-[var(--cds-text-muted)] font-mono pl-3">
+        <span className="text-[12px] text-[var(--cds-text-muted)] font-mono pl-3">
           {shortcut}
         </span>
       )}
@@ -95,29 +104,30 @@ export function ContextMenu({
   return (
     <div
       ref={menuRef}
+      data-cds="Menu"
       style={{ left: `${Math.max(8, left)}px`, top: `${Math.max(8, top)}px` }}
       onContextMenu={(e) => e.preventDefault()}
-      className="liquid-glass fixed z-50 w-56 rounded-xl p-1.5 space-y-0.5 shadow-2xl"
+      className="cds-popover-surface cds-dialog-enter fixed z-50 w-64 rounded-xl p-1.5 space-y-0.5"
     >
-      <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--cds-text-muted)] truncate">
+      <div className="px-3 py-1.5 text-[12px] font-medium text-[var(--cds-text-muted)] truncate">
         {isBatch
           ? `已选 ${menu.targetIds.length} 项素材`
           : menu.item.base_name}
       </div>
 
       {row(
-        <Check className="w-3.5 h-3.5 text-emerald-500" />,
+        <Check className="w-3.5 h-3.5 text-[var(--cds-status-keep)]" />,
         isBatch ? `批量保留 (${menu.targetIds.length})` : "保留",
         "P",
         () => onSetStatus(menu.targetIds, "keep"),
-        "text-emerald-500 font-medium"
+        "text-[var(--cds-status-keep)] font-medium"
       )}
       {row(
-        <X className="w-3.5 h-3.5 text-rose-500" />,
+        <X className="w-3.5 h-3.5 text-[var(--cds-status-reject)]" />,
         isBatch ? `批量去除 (${menu.targetIds.length})` : "去除",
         "X",
         () => onSetStatus(menu.targetIds, "reject"),
-        "text-rose-500 font-medium"
+        "text-[var(--cds-status-reject)] font-medium"
       )}
       {row(
         <RotateCcw className="w-3.5 h-3.5 text-[var(--cds-text-muted)]" />,
@@ -126,17 +136,105 @@ export function ContextMenu({
         () => onSetStatus(menu.targetIds, "pending")
       )}
 
+      {/* Quick Stars + Color Label Strip */}
+      <div
+        className="px-2 py-2 space-y-1.5 border-t border-[var(--cds-alpha-2)] mt-1"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center">
+            {[1, 2, 3, 4, 5].map((star) => (
+              <button
+                key={star}
+                type="button"
+                aria-label={`${star}星`}
+                title={`${star}星`}
+                onClick={() => {
+                  onSetRating(
+                    menu.targetIds,
+                    !isBatch && menu.item.rating === star ? 0 : star
+                  );
+                  onClose();
+                }}
+                className="w-6 h-6 rounded-md flex items-center justify-center hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+              >
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    !isBatch && menu.item.rating >= star
+                      ? "fill-amber-400 text-amber-500"
+                      : "text-[var(--cds-text-muted)]"
+                  }`}
+                />
+              </button>
+            ))}
+          </div>
+          {!isBatch && menu.item.rating > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onSetRating(menu.targetIds, 0);
+                onClose();
+              }}
+              className="text-[12px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] px-1.5 cursor-pointer"
+            >
+              清星
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex items-center gap-0.5">
+            {COLOR_LABELS.map((c) => {
+              const active = !isBatch && menu.item.color_label === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-label={`${c.name}色标`}
+                  title={`${c.name}色标`}
+                  onClick={() => {
+                    onSetColorLabel(menu.targetIds, active ? "" : c.id);
+                    onClose();
+                  }}
+                  className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-1)] cursor-pointer"
+                >
+                  <span
+                    className={`w-3.5 h-3.5 rounded-full ${c.bgClass} transition-transform ${
+                      active
+                        ? "ring-2 ring-[var(--cds-text-primary)] ring-offset-1 ring-offset-[var(--cds-surface-popover)] scale-110"
+                        : "opacity-75 hover:opacity-100"
+                    }`}
+                  />
+                </button>
+              );
+            })}
+          </div>
+          {!isBatch && menu.item.color_label !== "" && (
+            <button
+              type="button"
+              onClick={() => {
+                onSetColorLabel(menu.targetIds, "");
+                onClose();
+              }}
+              className="text-[12px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] px-1.5 cursor-pointer"
+            >
+              清色
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="my-1 border-t border-[var(--cds-alpha-2)]" />
 
       {!isBatch &&
         row(
-          <Maximize2 className="w-3.5 h-3.5 text-[#c6613f]" />,
+          <Maximize2 className="w-3.5 h-3.5 text-[var(--cds-text-accent)]" />,
           "大图精审",
           "G",
           () => onOpenSingle(menu.item.id)
         )}
       {row(
-        <Columns2 className="w-3.5 h-3.5 text-[#c6613f]" />,
+        <Columns2 className="w-3.5 h-3.5 text-[var(--cds-text-accent)]" />,
         isBatch ? "并排对比所选" : "与下一张并排对比",
         "C",
         onCompare
@@ -166,6 +264,20 @@ export function ContextMenu({
           null,
           () => onRevealFile(primaryPath)
         )}
+
+      <div className="my-1 border-t border-[var(--cds-alpha-2)]" />
+
+      {row(
+        <Trash2 className="w-3.5 h-3.5 text-[var(--cds-status-reject)]" />,
+        isBatch
+          ? `移入回收站 (${menu.targetItems.length} 组)…`
+          : IS_MAC
+          ? "移入废纸篓…"
+          : "移入系统回收站…",
+        null,
+        () => onTrashItems(menu.targetItems),
+        "text-[var(--cds-status-reject)] font-medium"
+      )}
     </div>
   );
 }

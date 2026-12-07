@@ -1,20 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Bot,
   Check,
+  Crown,
   ExternalLink,
   Loader2,
+  Move,
   RotateCcw,
+  Sparkles,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { MediaItem, MediaStatus } from "../types";
+import type {
+  AiBurstPickResult,
+  ExposureBoost,
+  MediaItem,
+  MediaStatus,
+  SharpnessScore,
+} from "../types";
+import { getBestSharpnessIdInGroup } from "../utils/burst";
+import { getColorLabelMeta } from "../utils/labels";
 import { MOD_KEY } from "../utils/platform";
+import {
+  FocusImageStage,
+  FocusToolbarControls,
+  type PeakingColor,
+  type PeakingSensitivity,
+} from "./FocusImageStage";
 
 interface CompareViewProps {
   items: MediaItem[];
   resolvePreviewSrc: (item: MediaItem) => string | null;
+  focusAssistOn: boolean;
+  onToggleFocusAssist: () => void;
+  showFocusPeaking: boolean;
+  onTogglePeaking: () => void;
+  showAfBoxes: boolean;
+  onToggleAfBoxes: () => void;
+  peakingColor: PeakingColor;
+  onChangeColor: (c: PeakingColor) => void;
+  peakingSensitivity: PeakingSensitivity;
+  onCycleSensitivity: () => void;
+  showExposureZebra?: boolean;
+  onToggleExposureZebra?: () => void;
+  exposureBoost?: ExposureBoost;
+  onCycleExposureBoost?: () => void;
+  sharpnessMap?: Record<string, SharpnessScore>;
+  aiBurstPick?: AiBurstPickResult | null;
+  aiBurstLoading?: boolean;
+  onAiPickBurst?: (items: MediaItem[]) => void;
   onSetStatus: (id: string, status: MediaStatus) => void;
   onOpenSingle: (id: string) => void;
 }
@@ -22,11 +58,33 @@ interface CompareViewProps {
 export function CompareView({
   items,
   resolvePreviewSrc,
+  focusAssistOn,
+  onToggleFocusAssist,
+  showFocusPeaking,
+  onTogglePeaking,
+  showAfBoxes,
+  onToggleAfBoxes,
+  peakingColor,
+  onChangeColor,
+  peakingSensitivity,
+  onCycleSensitivity,
+  showExposureZebra = false,
+  onToggleExposureZebra,
+  exposureBoost = 0,
+  onCycleExposureBoost,
+  sharpnessMap = {},
+  aiBurstPick = null,
+  aiBurstLoading = false,
+  onAiPickBurst,
   onSetStatus,
   onOpenSingle,
 }: CompareViewProps) {
   const [scale, setScale] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [panelOffsets, setPanelOffsets] = useState<
+    Record<string, { x: number; y: number }>
+  >({});
+  const [alignUnlock, setAlignUnlock] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
   const [videoErrorIds, setVideoErrorIds] = useState<Set<string>>(new Set());
   const gridRef = useRef<HTMLDivElement>(null);
@@ -37,6 +95,8 @@ export function CompareView({
   viewRef.current = { scale, pan };
   const dragRef = useRef<{
     active: boolean;
+    mode: "sync" | "offset";
+    panelId: string | null;
     startX: number;
     startY: number;
     origX: number;
@@ -45,6 +105,8 @@ export function CompareView({
     panelH: number;
   }>({
     active: false,
+    mode: "sync",
+    panelId: null,
     startX: 0,
     startY: 0,
     origX: 0,
@@ -56,6 +118,10 @@ export function CompareView({
   const shown = items.slice(0, 4);
   const shownKey = shown.map((i) => i.id).join("|");
   const gridCols = shown.length <= 2 ? "grid-cols-2" : "grid-cols-2 grid-rows-2";
+  const bestSharpId = getBestSharpnessIdInGroup(shown, sharpnessMap);
+  const hasAnyOffset = Object.values(panelOffsets).some(
+    (o) => Math.abs(o.x) > 0.5 || Math.abs(o.y) > 0.5
+  );
 
   const clampPan = useCallback(
     (
@@ -80,6 +146,7 @@ export function CompareView({
   const resetView = useCallback(() => {
     setScale(1);
     setPan({ x: 0, y: 0 });
+    setPanelOffsets({});
   }, []);
 
   useEffect(() => {
@@ -124,7 +191,7 @@ export function CompareView({
 
   if (shown.length < 2) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[var(--cds-text-muted)] bg-[var(--cds-surface-canvas)]">
+      <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[14px] text-[var(--cds-text-muted)] bg-[var(--cds-surface-canvas)]">
         <p>需要至少 2 项素材才能并排对比</p>
         <p>
           在网格或胶片条按住 {MOD_KEY} / Shift 选择 2~4 张照片，再切换至并排对比
@@ -135,70 +202,146 @@ export function CompareView({
 
   return (
     <div className="flex-1 relative flex flex-col bg-[var(--cds-surface-canvas)] overflow-hidden">
-      {/* Top Sync Zoom Controls */}
-      <div className="liquid-glass-clear absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 h-8 rounded-full text-xs">
-        <span className="text-[var(--cds-text-secondary)]">
-          同步对比 ({shown.length} 项)
-        </span>
-        <span className="text-[var(--cds-text-muted)] border-l border-[var(--cds-alpha-2)] pl-2 tabular-nums">
-          {Math.round(scale * 100)}%
-        </span>
-        <button
-          type="button"
-          onClick={() => setScale((s) => Math.min(5, +(s * 1.4).toFixed(2)))}
-          className="cds-press w-6 h-6 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center cursor-pointer"
-          title="同步放大"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            scale > 1.2
-              ? setScale((s) => Math.max(1, +(s / 1.4).toFixed(2)))
-              : resetView()
-          }
-          className="cds-press w-6 h-6 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center cursor-pointer"
-          title="同步缩小"
-        >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        {scale > 1.02 && (
+      {/* Top Sync Zoom & Focus Controls */}
+      <div className="flex flex-wrap items-center justify-center gap-2 px-3 pt-2.5 pb-1 z-20 shrink-0">
+        <div className="liquid-glass-clear flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] shrink-0">
+          <span className="text-[var(--cds-text-secondary)]">
+            同步对比 ({shown.length} 项)
+          </span>
+          <span className="font-mono text-[var(--cds-text-muted)] border-l border-[var(--cds-alpha-2)] pl-2 tabular-nums">
+            {Math.round(scale * 100)}%
+          </span>
           <button
             type="button"
-            onClick={resetView}
-            className="cds-press px-2 h-6 rounded-full bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[11px] flex items-center gap-1 cursor-pointer"
+            onClick={() => setScale((s) => Math.min(5, +(s * 1.4).toFixed(2)))}
+            className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center cursor-pointer"
+            title="同步放大"
           >
-            <RotateCcw className="w-3 h-3" /> 复位
+            <ZoomIn className="w-4 h-4" />
           </button>
-        )}
+          <button
+            type="button"
+            onClick={() =>
+              scale > 1.2
+                ? setScale((s) => Math.max(1, +(s / 1.4).toFixed(2)))
+                : resetView()
+            }
+            className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center cursor-pointer"
+            title="同步缩小"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          {(scale > 1.02 || hasAnyOffset) && (
+            <button
+              type="button"
+              onClick={resetView}
+              className="cds-press px-2.5 h-7 rounded-full bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[12.5px] flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> 复位
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setAlignUnlock((v) => !v)}
+            title="微调对齐模式：开启或按住 Alt 拖拽单张画面，快速对齐手持连拍的主体眼睛"
+            className={`cds-press px-2.5 h-7 rounded-full text-[12.5px] flex items-center gap-1 cursor-pointer border-l border-[var(--cds-alpha-2)] ml-0.5 ${
+              alignUnlock
+                ? "bg-amber-500 text-stone-950 font-semibold"
+                : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)]"
+            }`}
+          >
+            <Move className="w-3.5 h-3.5" />
+            {alignUnlock ? "独立对齐: 开" : "微调对齐 (Alt+拖拽)"}
+          </button>
+          {onAiPickBurst && shown.filter((i) => i.media_type === "image").length >= 2 && (
+            <button
+              type="button"
+              disabled={aiBurstLoading}
+              onClick={() =>
+                onAiPickBurst(shown.filter((i) => i.media_type === "image"))
+              }
+              title="结合算法清晰度与视觉大模型，自动挑出连拍最佳表情/构图瞬间"
+              className="cds-btn-squish px-3 h-7 rounded-full text-[12.5px] font-medium bg-[var(--cds-surface-2)] hover:bg-[var(--cds-fill-accent)] hover:text-white text-[var(--cds-text-primary)] flex items-center gap-1.5 cursor-pointer border-l border-[var(--cds-border)] ml-0.5 disabled:opacity-55 transition-colors"
+            >
+              {aiBurstLoading ? (
+                <>
+                  <span className="cds-status-dot" data-kind="running" />
+                  <span className="cds-shimmer-text">AI 优选…</span>
+                </>
+              ) : (
+                <>
+                  <Bot className="w-3.5 h-3.5" />
+                  <span>AI 优选</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+
+        <FocusToolbarControls
+          focusAssistOn={focusAssistOn}
+          onToggleFocusAssist={onToggleFocusAssist}
+          showFocusPeaking={showFocusPeaking}
+          onTogglePeaking={onTogglePeaking}
+          showAfBoxes={showAfBoxes}
+          onToggleAfBoxes={onToggleAfBoxes}
+          peakingColor={peakingColor}
+          onChangeColor={onChangeColor}
+          peakingSensitivity={peakingSensitivity}
+          onCycleSensitivity={onCycleSensitivity}
+          showExposureZebra={showExposureZebra}
+          onToggleExposureZebra={onToggleExposureZebra}
+          exposureBoost={exposureBoost}
+          onCycleExposureBoost={onCycleExposureBoost}
+        />
       </div>
+
+      {/* AI Burst Pick Explanation Banner */}
+      {aiBurstPick && shown.some((i) => i.id === aiBurstPick.best_id) && (
+        <div
+          className="mx-3 mt-1.5 px-3.5 py-2 rounded-xl bg-[var(--cds-surface-2)] flex items-center justify-between gap-2 text-[13px] shrink-0"
+          style={{ boxShadow: "inset 0 0 0 1px var(--cds-clay)" }}
+        >
+          <span className="flex items-center gap-2 text-[var(--cds-text-primary)] truncate">
+            <Sparkles className="w-4 h-4 text-[var(--cds-text-brand)] shrink-0" />
+            <strong className="font-voice font-semibold text-[var(--cds-text-brand)] shrink-0">
+              AI 优选推荐：
+              {shown.find((i) => i.id === aiBurstPick.best_id)?.base_name}
+            </strong>
+            <span className="font-voice text-[var(--cds-text-secondary)] truncate text-[13px]">
+              {aiBurstPick.reason}
+            </span>
+          </span>
+        </div>
+      )}
 
       {/* Synchronized Panels */}
       <div
         ref={gridRef}
-        className={`flex-1 grid ${gridCols} gap-2 p-3 pt-12 min-h-0`}
+        className={`flex-1 grid ${gridCols} gap-2 px-3 pb-3 pt-1.5 min-h-0`}
       >
         {shown.map((item) => {
           const src = resolvePreviewSrc(item);
+          const itemOffset = panelOffsets[item.id] ?? { x: 0, y: 0 };
+          const isBest = bestSharpId === item.id;
+          const isAiWinner = aiBurstPick?.best_id === item.id;
           return (
             <div
               key={item.id}
               data-compare-panel
               onMouseDown={(e) => {
-                if (
-                  scale <= 1.02 ||
-                  (e.target as HTMLElement).closest("video, button")
-                ) {
-                  return;
-                }
+                if ((e.target as HTMLElement).closest("video, button")) return;
+                const isOffsetMode = alignUnlock || e.altKey;
+                if (!isOffsetMode && scale <= 1.02) return;
                 const rect = e.currentTarget.getBoundingClientRect();
                 dragRef.current = {
                   active: true,
+                  mode: isOffsetMode ? "offset" : "sync",
+                  panelId: item.id,
                   startX: e.clientX,
                   startY: e.clientY,
-                  origX: pan.x,
-                  origY: pan.y,
+                  origX: isOffsetMode ? itemOffset.x : pan.x,
+                  origY: isOffsetMode ? itemOffset.y : pan.y,
                   panelW: rect.width,
                   panelH: rect.height,
                 };
@@ -206,21 +349,27 @@ export function CompareView({
               }}
               onMouseMove={(e) => {
                 if (!dragRef.current.active) return;
-                setPan(
-                  clampPan(
-                    {
-                      x:
-                        dragRef.current.origX +
-                        (e.clientX - dragRef.current.startX),
-                      y:
-                        dragRef.current.origY +
-                        (e.clientY - dragRef.current.startY),
+                const nx = dragRef.current.origX + (e.clientX - dragRef.current.startX);
+                const ny = dragRef.current.origY + (e.clientY - dragRef.current.startY);
+                if (dragRef.current.mode === "offset" && dragRef.current.panelId) {
+                  const pid = dragRef.current.panelId;
+                  setPanelOffsets((prev) => ({
+                    ...prev,
+                    [pid]: {
+                      x: Math.max(-400, Math.min(400, nx)),
+                      y: Math.max(-400, Math.min(400, ny)),
                     },
-                    scale,
-                    dragRef.current.panelW,
-                    dragRef.current.panelH
-                  )
-                );
+                  }));
+                } else {
+                  setPan(
+                    clampPan(
+                      { x: nx, y: ny },
+                      scale,
+                      dragRef.current.panelW,
+                      dragRef.current.panelH
+                    )
+                  );
+                }
               }}
               onMouseUp={() => {
                 dragRef.current.active = false;
@@ -235,20 +384,53 @@ export function CompareView({
                 if (scale > 1.05) resetView();
                 else setScale(2.4);
               }}
-              className={`relative rounded-xl overflow-hidden bg-black/40 border border-[var(--cds-alpha-2)] flex items-center justify-center ${
-                scale > 1.02
+              style={{
+                boxShadow: isAiWinner
+                  ? "0 0 0 2px var(--cds-clay), 0 8px 24px hsl(from var(--cds-clay) h s l / 22%)"
+                  : isBest
+                  ? "0 0 0 1.5px rgba(245, 158, 11, 0.78)"
+                  : "var(--cds-panel-shadow)",
+              }}
+              className={`relative rounded-xl overflow-hidden bg-[var(--cds-surface-canvas)] flex items-center justify-center ${
+                alignUnlock
+                  ? dragging
+                    ? "cursor-grabbing"
+                    : "cursor-move"
+                  : scale > 1.02
                   ? dragging
                     ? "cursor-grabbing"
                     : "cursor-grab"
                   : "cursor-zoom-in"
               }`}
             >
-              {/* Top-left filename + status */}
-              <div className="liquid-glass-clear absolute top-2.5 left-2.5 z-10 px-2.5 h-7 rounded-full flex items-center gap-1.5 text-[11px]">
-                <span className="font-medium text-[var(--cds-text-primary)] truncate max-w-[140px]">
+              {/* Top-left filename + rating + color + format */}
+              <div className="liquid-glass-clear absolute top-2.5 left-2.5 z-10 px-3 h-8.5 rounded-full flex items-center gap-2 text-[12.5px]">
+                {getColorLabelMeta(item.color_label) && (
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${getColorLabelMeta(item.color_label)!.bgClass} ring-1 ring-white/50 shrink-0`}
+                  />
+                )}
+                <span className="font-medium text-[var(--cds-text-primary)] truncate max-w-[150px]">
                   {item.base_name}
                 </span>
-                <span className="text-[10px] font-mono text-[var(--cds-text-muted)]">
+                {item.rating > 0 && (
+                  <span className="font-mono text-[12px] font-semibold text-[var(--cds-status-warn)] tabular-nums">
+                    ★{item.rating}
+                  </span>
+                )}
+                {isBest && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500 text-black text-[11.5px] font-semibold leading-none">
+                    <Crown className="w-3 h-3" />
+                    最清晰
+                  </span>
+                )}
+                {isAiWinner && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--cds-brand)] text-white text-[11.5px] font-semibold leading-none">
+                    <Sparkles className="w-3 h-3" />
+                    AI 推荐
+                  </span>
+                )}
+                <span className="text-[11.5px] font-mono text-[var(--cds-text-muted)]">
                   {item.media_type === "video"
                     ? "VID"
                     : item.jpg_path && item.raw_path
@@ -260,36 +442,38 @@ export function CompareView({
               </div>
 
               {/* Top-right Quick Keep/Reject */}
-              <div className="liquid-glass-clear absolute top-2.5 right-2.5 z-10 px-1.5 h-7 rounded-full flex items-center gap-1">
+              <div className="liquid-glass-clear absolute top-2.5 right-2.5 z-10 px-2 h-8.5 rounded-full flex items-center gap-1">
                 <button
                   type="button"
                   title="保留此张"
+                  aria-label={`保留 ${item.base_name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSetStatus(item.id, item.status === "keep" ? "pending" : "keep");
                   }}
-                  className={`cds-press w-5 h-5 rounded-full flex items-center justify-center cursor-pointer ${
+                  className={`cds-press w-6.5 h-6.5 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
                     item.status === "keep"
                       ? "bg-emerald-600 text-white"
-                      : "hover:bg-emerald-600/25 text-emerald-500"
+                      : "hover:bg-[var(--cds-status-keep-bg)] text-[var(--cds-status-keep)]"
                   }`}
                 >
-                  <Check className="w-3 h-3" />
+                  <Check className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   title="去除此张"
+                  aria-label={`去除 ${item.base_name}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSetStatus(item.id, item.status === "reject" ? "pending" : "reject");
                   }}
-                  className={`cds-press w-5 h-5 rounded-full flex items-center justify-center cursor-pointer ${
+                  className={`cds-press w-6.5 h-6.5 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
                     item.status === "reject"
                       ? "bg-rose-600 text-white"
-                      : "hover:bg-rose-600/25 text-rose-500"
+                      : "hover:bg-[var(--cds-status-reject-bg)] text-[var(--cds-status-reject)]"
                   }`}
                 >
-                  <X className="w-3 h-3" />
+                  <X className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
@@ -297,7 +481,7 @@ export function CompareView({
                     e.stopPropagation();
                     onOpenSingle(item.id);
                   }}
-                  className="px-1.5 text-[10px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                  className="px-2.5 h-6.5 rounded-full text-[12.5px] font-medium text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
                 >
                   精审
                 </button>
@@ -332,7 +516,7 @@ export function CompareView({
                             path: item.video_path,
                           }).catch(() => {});
                         }}
-                        className="cds-press inline-flex items-center gap-1.5 px-3 h-7 rounded-lg text-[11px] bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)] cursor-pointer"
+                        className="cds-press inline-flex items-center gap-1.5 px-3.5 h-8 rounded-lg text-[12.5px] bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)] cursor-pointer"
                       >
                         <ExternalLink className="w-3 h-3" />
                         用系统默认播放器打开
@@ -341,23 +525,47 @@ export function CompareView({
                   </div>
                 )
               ) : src ? (
-                <img
+                <FocusImageStage
                   src={src}
                   alt={item.base_name}
-                  draggable={false}
-                  style={{
-                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
-                    transition: dragging
-                      ? "none"
-                      : "transform 150ms var(--cds-ease-swift)",
-                  }}
-                  className="max-h-full max-w-full object-contain select-none"
+                  jpgPath={item.jpg_path}
+                  rawPath={item.raw_path}
+                  scale={scale}
+                  pan={{ x: pan.x + itemOffset.x, y: pan.y + itemOffset.y }}
+                  dragging={dragging}
+                  showFocusPeaking={focusAssistOn && showFocusPeaking}
+                  peakingColor={peakingColor}
+                  peakingSensitivity={peakingSensitivity}
+                  showAfBoxes={focusAssistOn && showAfBoxes}
+                  showExposureZebra={showExposureZebra}
+                  exposureBoost={exposureBoost}
+                  wrapperClassName="relative w-full h-full flex items-center justify-center"
+                  imgClassName="max-h-full max-w-full object-contain select-none"
                 />
               ) : (
-                <div className="flex flex-col items-center gap-1.5 text-xs text-[var(--cds-text-muted)]">
-                  <Loader2 className="w-5 h-5 text-[#c6613f] animate-spin" />
+                <div className="flex flex-col items-center gap-2 text-[13.5px] text-[var(--cds-text-muted)]">
+                  <Loader2 className="w-6 h-6 text-[var(--cds-text-accent)] animate-spin" />
                   <span>正在提取预览…</span>
                 </div>
+              )}
+
+              {(itemOffset.x !== 0 || itemOffset.y !== 0) && (
+                <button
+                  type="button"
+                  title="仅归零当前面板的独立对齐偏移"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPanelOffsets((prev) => {
+                      const next = { ...prev };
+                      delete next[item.id];
+                      return next;
+                    });
+                  }}
+                  className="liquid-glass-clear cds-btn-squish absolute bottom-2.5 left-2.5 z-10 px-3 h-7.5 rounded-full text-[12px] font-medium text-[var(--cds-text-accent)] hover:bg-[var(--cds-alpha-2)] flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  已偏移 · 归零
+                </button>
               )}
             </div>
           );
