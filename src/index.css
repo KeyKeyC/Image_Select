@@ -1,179 +1,462 @@
 @import "tailwindcss";
 
+/* ==========================================================================
+   Claude Design System (CDS) Tokens & Primitives — Aligned to open-claude-ui
+   Versions: v5.11492.5 + v18.19841.1 Paint-Stop Model
+   - 35-stop gray / neutral / orange / blue scales + single-expression alpha
+   - Theme Ramp Inversion + V18 surface/wash/ground paint system
+   - Strict role separation: Clay (#c6613f/#d97757) = Claude/AI only,
+     Primary (#0b0b0b/#fff) = user primary CTA, Accent (#2a78d6) = selection/focus
+   - Typography: Apple + Claude fonts (Inter Variable, Newsreader Variable, JetBrains Mono)
+   ========================================================================== */
+
 :root,
-[data-theme="light"] {
+.cds-root {
+  --cds-theme-api: 1;
+  --cds-rem-scale: 1;
+
+  /* 1. 35-stop Pure Apple Neutral Gray Scale (crisp cold-neutral Light & Dark Pro) */
+  --cds-gray-0: #ffffff;
+  --cds-gray-20: #fafafa;
+  --cds-gray-30: #f5f5f7;
+  --cds-gray-40: #efeff4;
+  --cds-gray-50: #e8e8ed;
+  --cds-gray-100: #e5e5ea;
+  --cds-gray-150: #dcdce2;
+  --cds-gray-200: #d1d1d6;
+  --cds-gray-250: #c7c7cc;
+  --cds-gray-300: #aeaeb2;
+  --cds-gray-350: #98989d;
+  --cds-gray-400: #8e8e93;
+  --cds-gray-450: #7c7c80;
+  --cds-gray-500: #6e6e73;
+  --cds-gray-550: #636366;
+  --cds-gray-600: #515154;
+  --cds-gray-650: #48484a;
+  --cds-gray-700: #3a3a3c;
+  --cds-gray-750: #2c2c2e;
+  --cds-gray-800: #242426;
+  --cds-gray-830: #1c1c1e;
+  --cds-gray-850: #141416;
+  --cds-gray-900: #1d1d1f;
+
+  /* 2. Unified Apple System Blue & Subtle Editorial Warmth */
+  --cds-orange-100: #ebf4ff;
+  --cds-orange-200: #cde2fb;
+  --cds-orange-400: #409cff;
+  --cds-orange-450: #0a84ff;
+  --cds-orange-500: #007aff;
+  --cds-orange-600: #005ec4;
+
+  --cds-blue-50: #eff6ff;
+  --cds-blue-100: #dbeafe;
+  --cds-blue-250: #93c5fd;
+  --cds-blue-300: #64b5f6;
+  --cds-blue-400: #409cff;
+  --cds-blue-450: #007aff;
+  --cds-blue-500: #0066d6;
+  --cds-blue-600: #005ec4;
+  --cds-blue-800: #0a366b;
+  --cds-blue-900: #082347;
+
+  /* 3. Neutral Theme Ramp (Light default, inverted cleanly in Dark) */
+  --cds-neutral-0: var(--cds-gray-0);
+  --cds-neutral-50: var(--cds-gray-50);
+  --cds-neutral-100: var(--cds-gray-100);
+  --cds-neutral-150: var(--cds-gray-150);
+  --cds-neutral-200: var(--cds-gray-200);
+  --cds-neutral-300: var(--cds-gray-300);
+  --cds-neutral-400: var(--cds-gray-400);
+  --cds-neutral-500: var(--cds-gray-500);
+  --cds-neutral-600: var(--cds-gray-600);
+  --cds-neutral-700: var(--cds-gray-700);
+  --cds-neutral-750: var(--cds-gray-750);
+  --cds-neutral-800: var(--cds-gray-800);
+  --cds-neutral-850: var(--cds-gray-850);
+  --cds-neutral-900: var(--cds-gray-900);
+
+  /* 4. Single-Expression Alpha Ladder (auto-inverts via neutral-900) */
+  --cds-alpha-1: hsl(from var(--cds-neutral-900) h s l / 5%);
+  --cds-alpha-2: hsl(from var(--cds-neutral-900) h s l / 9%);
+  --cds-alpha-3: hsl(from var(--cds-neutral-900) h s l / 14%);
+  --cds-alpha-4: hsl(from var(--cds-neutral-900) h s l / 22%);
+  --cds-alpha-5: hsl(from var(--cds-neutral-900) h s l / 34%);
+  --cds-alpha-6: hsl(from var(--cds-neutral-900) h s l / 48%);
+
+  /* 5. Official Light Surface Elevation (Crisp Apple Neutral Chrome) */
+  --cds-surface-0: var(--cds-gray-30); /* #f5f5f7 */
+  --cds-surface-1: var(--cds-gray-20); /* #fafafa */
+  --cds-surface-2: var(--cds-gray-0);  /* #ffffff */
+  --cds-surface-3: var(--cds-gray-40); /* #efeff4 */
+  --cds-surface-popover: var(--cds-gray-0);
+  --cds-surface-panel: var(--cds-surface-1);
+  --cds-page-bg: var(--cds-surface-0);
+  --cds-scroll-fade-strip-color: var(--cds-surface-1);
+
+  /* 6. Text Tokens (opacity is NEVER used on text elements) */
+  --cds-text-primary: var(--cds-neutral-900);
+  --cds-text-secondary: var(--cds-neutral-600);
+  --cds-text-muted: var(--cds-neutral-500);
+  --cds-text-tertiary: var(--cds-neutral-500);
+  --cds-text-disabled: var(--cds-alpha-4);
+
+  /* 7. Role System — Strict Role Separation */
+  --cds-clay: var(--cds-orange-500);
+  --cds-clay-hover: var(--cds-orange-450);
+  --cds-clay-emphasized: var(--cds-orange-500);
+  --cds-clay-light: hsl(from var(--cds-orange-500) h s l / 12%);
+
+  /* Brand = Claude / AI ONLY */
+  --cds-fill-brand: var(--cds-clay-emphasized);      /* #c6613f */
+  --cds-fill-brand-hover: var(--cds-clay-hover);     /* #d97757 */
+  --cds-fill-brand-subtle: var(--cds-clay-light);
+  --cds-on-brand: #ffffff;
+  --cds-text-brand: var(--cds-orange-600);
+
+  /* Legacy alias preserved safely for Claude/AI elements */
+  --cds-brand: var(--cds-fill-brand);
+  --cds-brand-hover: var(--cds-fill-brand-hover);
+  --cds-brand-subtle: var(--cds-fill-brand-subtle);
+
+  /* Primary = User's primary non-AI CTA (black ink in light, white ink in dark) */
+  --cds-fill-primary: var(--cds-neutral-900);
+  --cds-fill-primary-hover: var(--cds-neutral-750);
+  --cds-on-primary: #ffffff;
+
+  /* Accent = Focus ring, toggles, active selection, active media progress */
+  --cds-role-accent-fill: var(--cds-blue-450);       /* #2a78d6 */
+  --cds-role-accent-fill-hover: var(--cds-blue-400);
+  --cds-role-accent-250: var(--cds-blue-250);        /* #86b6ef */
+  --cds-role-accent-600: var(--cds-blue-600);        /* #184f95 */
+  --cds-fill-accent: var(--cds-role-accent-fill);
+  --cds-fill-accent-hover: var(--cds-role-accent-fill-hover);
+  --cds-border-accent: var(--cds-role-accent-250);
+  --cds-text-accent: var(--cds-role-accent-600);
+  --cds-bg-accent: var(--cds-blue-100);              /* #cde2fb */
+  --cds-accent-subtle: hsl(from var(--cds-blue-450) h s l / 12%);
+
+  /* Secondary / Ghost / Control Fills */
+  --cds-fill-secondary: var(--cds-alpha-1);
+  --cds-fill-secondary-hover: var(--cds-alpha-2);
+  --cds-fill-control: var(--cds-alpha-2);
+  --cds-fill-ghost-hover: var(--cds-alpha-1);
+  --cds-fill-ghost-selected: var(--cds-alpha-2);
+  --cds-bg-neutral: var(--cds-alpha-1);
+  --cds-bg-surface: var(--cds-surface-2);
+  --cds-bg-surface-0: var(--cds-surface-0);
+  --cds-bg-surface-1: var(--cds-surface-1);
+  --cds-bg-surface-2: var(--cds-surface-2);
+  --cds-bg-surface-3: var(--cds-surface-3);
+
+  /* Semantic Photographic Culling States */
+  --cds-status-keep: #1e8e3e;
+  --cds-status-keep-bg: rgba(30, 142, 62, 0.11);
+  --cds-status-reject: #d93025;
+  --cds-status-reject-bg: rgba(217, 48, 37, 0.11);
+  --cds-status-star: #d97706;
+  --cds-status-star-bg: rgba(217, 119, 6, 0.12);
+  --cds-status-warn: #d97706;
+  --cds-status-warn-bg: rgba(217, 119, 6, 0.12);
+  --cds-fill-danger: #d93025;
+  --cds-surface-canvas: #ececef;
+  --cds-segmented-track: var(--cds-alpha-1);
+  --cds-segmented-thumb: var(--cds-surface-2);
+
+  /* Adaptive Histogram Chart Palette (Light Appearance) */
+  --cds-hist-bg: #ffffff;
+  --cds-hist-r: rgba(220, 38, 38, 0.22);
+  --cds-hist-g: rgba(22, 163, 74, 0.21);
+  --cds-hist-b: rgba(0, 122, 255, 0.24);
+  --cds-hist-luma-fill: rgba(29, 29, 31, 0.08);
+  --cds-hist-luma-stroke: rgba(29, 29, 31, 0.48);
+
+  /* 8. Hairline Borders & Focus Shadow */
+  --cds-ring-hairline: 1px;
+  --cds-border: var(--cds-alpha-2);
+  --cds-border-strong: var(--cds-alpha-3);
+  --cds-border-subtle: var(--cds-alpha-2);
+  --cds-border-card: var(--cds-border);
+  --cds-focus-shadow: inset 0 0 0 1px var(--cds-page-bg),
+                      0 0 0 1px var(--cds-fill-accent),
+                      0 0 6px 1px var(--cds-bg-accent);
+
+  /* 9. Shadows */
+  --cds-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --cds-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.06), 0 0 0 0.5px var(--cds-alpha-2);
+  --cds-shadow-md: 0 6px 20px rgba(0, 0, 0, 0.09), 0 0 0 0.5px var(--cds-alpha-2);
+  --cds-shadow-lg: 0 12px 36px rgba(0, 0, 0, 0.14), 0 0 0 0.5px var(--cds-alpha-2);
+  --cds-shadow-popover: 0 18px 50px rgba(0, 0, 0, 0.18), 0 0 0 var(--cds-ring-hairline) var(--cds-alpha-2);
+  --cds-shadow-drop-glow: inset 0 0 0 2px var(--cds-fill-accent), 0 0 32px rgba(42, 120, 214, 0.18);
+  --cds-panel-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+
+  /* 10. Official Spring Physics & Motion Curves */
+  --cds-ease-swift: cubic-bezier(0.165, 0.84, 0.44, 1);
+  --cds-ease-snap: cubic-bezier(0.2, 0.9, 0.3, 1);
+  --cds-ease-overshoot: cubic-bezier(0.34, 1.3, 0.64, 1);
+  --cds-ease-pop: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --cds-ease-pulse: cubic-bezier(0.4, 0, 0.2, 1);
+  --cds-dur-fast: 60ms;
+  --cds-dur-snap: 0.12s;
+  --cds-dur-base: 0.2s;
+  --cds-dur-sheet: 0.3s;
+  --cds-dur-slow: 0.45s;
+  --cds-btn-spring: linear(0, .2459, .6526, .9468, 1.0764, 1.0915, 1.0585, 1.0219, .9993, .9914, .9921, .9957, .9988, 1.0004, 1);
+
+  /* 11. Official Apple + Claude Font Stacks (User-scaled for readability) */
+  --font-cjk-sans: "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-cjk-serif: "Noto Serif SC", "Songti SC", "PingFang SC", serif;
+  --cds-font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", var(--font-cjk-sans);
+  --cds-font-sans-display: "Inter Variable", -apple-system, BlinkMacSystemFont, "SF Pro Display", var(--font-cjk-sans);
+  --cds-font-voice: "Newsreader Variable", Georgia, "New York", var(--font-cjk-serif);
+  --cds-font-mono-ui: "JetBrains Mono Variable", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* 12. V5 Typography & Control Geometry */
+  --cds-font-size-caption: calc(0.78125rem * var(--cds-rem-scale, 1));  /* 12.5px */
+  --cds-font-size-footnote: calc(0.8125rem * var(--cds-rem-scale, 1));  /* 13px */
+  --cds-font-size-body: calc(0.875rem * var(--cds-rem-scale, 1));       /* 14px */
+  --cds-font-size-heading: calc(0.9375rem * var(--cds-rem-scale, 1));   /* 15px */
+  --cds-font-size-title: calc(1.375rem * var(--cds-rem-scale, 1));      /* 22px */
+
+  --cds-toolbar-strip: var(--cds-surface-1);
+  --cds-toolbar-line: var(--cds-border);
+
+  /* 13. Z-Index Hierarchy (v5: coachmark < modal < popover/tooltip < toast) */
+  --cds-z-coachmark: 35;
+  --cds-z-modal: 40;
+  --cds-z-popover: 50;
+  --cds-z-tooltip: 50;
+  --cds-z-toast: 60;
+
+  /* 14. V18.19841.1 Paint-Stop Layer */
+  --cds-wash-ink: var(--cds-neutral-900);
+  --cds-ground: var(--cds-surface-0);
+  --cds-ground-line: var(--cds-surface-0);
+  --cds-ground-keeps-line: ;
+  --cds-fill-card--mix: var(--cds-wash-ink) 3%;
+  --cds-fill-card-hover--mix: var(--cds-wash-ink) 6%;
+  --cds-bg-neutral--mix: var(--cds-wash-ink) 5%;
+  --cds-bg-accent--mix: var(--cds-blue-450) 11%;
+  --cds-ground-fill: transparent 0%;
+  --cds-ground-fill-keeps-line: initial;
+  --cds-ground-line-kept: var(--cds-ground-fill-keeps-line) var(--cds-ground-line, var(--cds-page-bg));
+
+  /* Scroll-fade & Sticky-edge runtime registers */
+  --cds-scroll-fade-size: 28px;
+  --cds-sticky-edge-active: 0;
+  --cds-sticky-edge-start: 0;
+  --cds-sticky-edge-end: 0;
+
   color-scheme: light;
-  /* CDS Light Mode (Warm Paper White + Clay Accent) */
-  --cds-surface-0: #f6f6f3;
-  --cds-surface-1: #fcfcfb;
-  --cds-surface-2: #ffffff;
-  --cds-surface-3: #ffffff;
-  --cds-surface-canvas: #f2f1ec;
-
-  --cds-text-primary: #0b0b0b;
-  --cds-text-secondary: #52514e;
-  --cds-text-muted: #898781;
-
-  --cds-alpha-1: rgba(11, 11, 11, 0.045);
-  --cds-alpha-2: rgba(11, 11, 11, 0.09);
-  --cds-alpha-3: rgba(11, 11, 11, 0.16);
-
-  --cds-segmented-track: rgba(11, 11, 11, 0.055);
-  --cds-segmented-thumb: #ffffff;
-
-  --cds-panel-shadow: 0 0 0 1px rgba(11, 11, 11, 0.08), 0 1px 3px rgba(0, 0, 0, 0.04);
-  --cds-panel-shadow-hover: 0 0 0 1px rgba(11, 11, 11, 0.14), 0 6px 18px -4px rgba(0, 0, 0, 0.09);
-
-  --glass-bg: rgba(252, 252, 251, 0.82);
-  --glass-bg-clear: rgba(255, 255, 255, 0.78);
-  --glass-border: rgba(11, 11, 11, 0.09);
-  --glass-shadow: 0 8px 24px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.04);
 }
 
-[data-theme="dark"] {
+/* Retina hairline compensation */
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx), (resolution >= 2x) {
+  :root,
+  .cds-root,
+  .cds-root[data-mode="dark"],
+  [data-mode="dark"] .cds-root {
+    --cds-ring-hairline: 0.5px;
+  }
+}
+@media (-webkit-min-device-pixel-ratio: 3), (min-resolution: 3dppx), (resolution >= 3x) {
+  :root,
+  .cds-root,
+  .cds-root[data-mode="dark"],
+  [data-mode="dark"] .cds-root {
+    --cds-ring-hairline: calc(1px / 3);
+  }
+}
+
+/* ==========================================================================
+   Dark Mode — Official Theme Ramp Inversion (supports root & descendant .cds-root)
+   ========================================================================== */
+[data-mode="dark"],
+[data-mode="dark"] .cds-root,
+.cds-root[data-mode="dark"],
+.dark,
+.dark .cds-root,
+.cds-root.dark {
+  --cds-surface-0: #0b0b0d;
+  --cds-surface-1: var(--cds-gray-850);      /* #141416 */
+  --cds-surface-2: var(--cds-gray-830);      /* #1c1c1e */
+  --cds-surface-3: var(--cds-gray-800);      /* #242426 */
+  --cds-surface-popover: var(--cds-gray-750);/* #2c2c2e */
+  --cds-surface-panel: var(--cds-surface-1);
+  --cds-scroll-fade-strip-color: var(--cds-surface-1);
+
+  --cds-clay: var(--cds-orange-450);         /* #0a84ff */
+  --cds-clay-hover: var(--cds-orange-400);   /* #409cff */
+  --cds-clay-light: rgba(10, 132, 255, 0.16);
+  --cds-text-brand: var(--cds-orange-400);   /* #409cff */
+
+  /* Blue Accent role inversion in Dark */
+  --cds-role-accent-fill: #0a84ff;
+  --cds-role-accent-fill-hover: #409cff;
+  --cds-role-accent-250: var(--cds-blue-800);
+  --cds-role-accent-600: #409cff;
+  --cds-fill-accent: #0a84ff;
+  --cds-fill-accent-hover: #409cff;
+  --cds-border-accent: #0a366b;
+  --cds-text-accent: #409cff;
+  --cds-bg-accent: var(--cds-blue-900);
+  --cds-accent-subtle: rgba(10, 132, 255, 0.16);
+
+  /* Theme Ramp Inversion */
+  --cds-neutral-0: var(--cds-gray-900);
+  --cds-neutral-50: var(--cds-gray-850);
+  --cds-neutral-100: var(--cds-gray-800);
+  --cds-neutral-150: var(--cds-gray-750);
+  --cds-neutral-200: var(--cds-gray-700);
+  --cds-neutral-300: var(--cds-gray-600);
+  --cds-neutral-400: var(--cds-gray-400);    /* #898781 */
+  --cds-neutral-500: var(--cds-gray-400);
+  --cds-neutral-600: var(--cds-gray-200);    /* #d1d0c8 */
+  --cds-neutral-700: var(--cds-gray-100);
+  --cds-neutral-750: var(--cds-gray-150);
+  --cds-neutral-800: var(--cds-gray-50);
+  --cds-neutral-850: var(--cds-gray-50);     /* #f0efec */
+  --cds-neutral-900: var(--cds-gray-0);      /* #ffffff */
+
+  --cds-on-primary: var(--cds-gray-900);     /* #0b0b0b on white ink button */
+
+  --cds-status-keep: #4ade80;
+  --cds-status-keep-bg: rgba(74, 222, 128, 0.14);
+  --cds-status-reject: #f87171;
+  --cds-status-reject-bg: rgba(248, 113, 113, 0.14);
+  --cds-status-star: #fbbf24;
+  --cds-status-star-bg: rgba(251, 191, 36, 0.14);
+  --cds-status-warn: #fbbf24;
+  --cds-status-warn-bg: rgba(251, 191, 36, 0.14);
+  --cds-fill-danger: #ff453a;
+  --cds-surface-canvas: #060606;
+
+  /* Adaptive Histogram Chart Palette (Dark Pro Appearance) */
+  --cds-hist-bg: #141416;
+  --cds-hist-r: rgba(248, 113, 113, 0.28);
+  --cds-hist-g: rgba(74, 222, 128, 0.26);
+  --cds-hist-b: rgba(96, 165, 250, 0.28);
+  --cds-hist-luma-fill: rgba(255, 255, 255, 0.15);
+  --cds-hist-luma-stroke: rgba(255, 255, 255, 0.46);
+
+  --cds-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --cds-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4), 0 0 0 var(--cds-ring-hairline) rgba(255, 255, 255, 0.06);
+  --cds-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.48), 0 0 0 var(--cds-ring-hairline) rgba(255, 255, 255, 0.08);
+  --cds-shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 var(--cds-ring-hairline) rgba(255, 255, 255, 0.10);
+  --cds-shadow-popover: 0 22px 60px rgba(0, 0, 0, 0.72), 0 0 0 var(--cds-ring-hairline) rgba(255, 255, 255, 0.11);
+  --cds-shadow-drop-glow: inset 0 0 0 2px var(--cds-fill-accent), 0 0 36px rgba(42, 120, 214, 0.24);
+  --cds-panel-shadow: none;
+
   color-scheme: dark;
-  /* CDS Dark Mode (Warm Charcoal + Clay Accent) */
-  --cds-surface-0: #161615;
-  --cds-surface-1: #1c1c1a;
-  --cds-surface-2: #242422;
-  --cds-surface-3: #2e2e2b;
-  --cds-surface-canvas: #111110;
-
-  --cds-text-primary: #f0efec;
-  --cds-text-secondary: #c3c2b7;
-  --cds-text-muted: #898781;
-
-  --cds-alpha-1: rgba(255, 255, 255, 0.055);
-  --cds-alpha-2: rgba(255, 255, 255, 0.10);
-  --cds-alpha-3: rgba(255, 255, 255, 0.18);
-
-  --cds-segmented-track: rgba(255, 255, 255, 0.065);
-  --cds-segmented-thumb: #2e2e2b;
-
-  --cds-panel-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 2px 6px rgba(0, 0, 0, 0.25);
-  --cds-panel-shadow-hover: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 8px 24px -4px rgba(0, 0, 0, 0.45);
-
-  --glass-bg: rgba(26, 26, 25, 0.78);
-  --glass-bg-clear: rgba(22, 22, 21, 0.72);
-  --glass-border: rgba(255, 255, 255, 0.11);
-  --glass-shadow: 0 10px 30px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 
-:root {
-  --cds-brand: #c6613f;
-  --cds-clay: #d97757;
-  --cds-ease-swift: cubic-bezier(0.16, 1, 0.3, 1);
-  --cds-ease-snap: cubic-bezier(0.32, 0.72, 0, 1);
-  --cds-dur-snap: 120ms;
-  --cds-btn-spring: linear(0, 0.2459, 0.6526, 0.9468, 1.0764, 1.0915, 1.0585, 1.0219, 0.9993, 0.9914, 0.9921, 0.9957, 0.9988, 1.0004, 1);
+/* ==========================================================================
+   V5.8 Window-Inactive Desaturation + CoachMark Inherit
+   ========================================================================== */
+[data-window-active="false"],
+[data-window-active="false"] .cds-root {
+  --cds-role-accent-fill: var(--cds-gray-450);
+  --cds-role-accent-fill-hover: var(--cds-gray-400);
+  --cds-fill-accent: var(--cds-gray-450);
+  --cds-border-accent: var(--cds-gray-350);
+  --cds-text-accent: var(--cds-text-secondary);
 }
 
-body {
+[data-window-active="false"] :is(.cds-skeleton, [data-cds]) {
+  --cds-fill-brand: var(--cds-gray-450);
+  --cds-fill-brand-hover: var(--cds-gray-400);
+  --cds-fill-primary: var(--cds-gray-450);
+  --cds-fill-primary-hover: var(--cds-gray-400);
+  --cds-fill-accent-hover: var(--cds-role-accent-fill-hover);
+}
+
+[data-window-active="false"] [data-cds="CoachMark"] {
+  --cds-fill-accent: inherit;
+}
+
+/* ==========================================================================
+   V18 Surface & Ground Paint Utilities + Overlay Page-BG Rebinding
+   ========================================================================== */
+:where(.bg-surface-0) { background-color: var(--cds-surface-0); --cds-ground: var(--cds-surface-0); --cds-ground-line: var(--cds-surface-0); --cds-page-bg: var(--cds-surface-0); }
+:where(.bg-surface-1) { background-color: var(--cds-surface-1); --cds-ground: var(--cds-surface-1); --cds-ground-line: var(--cds-surface-1); --cds-page-bg: var(--cds-surface-1); }
+:where(.bg-surface-2) { background-color: var(--cds-surface-2); --cds-ground: var(--cds-surface-2); --cds-ground-line: var(--cds-surface-2); --cds-page-bg: var(--cds-surface-2); }
+:where(.bg-surface-3) { background-color: var(--cds-surface-3); --cds-ground: var(--cds-surface-3); --cds-ground-line: var(--cds-surface-3); --cds-page-bg: var(--cds-surface-3); }
+
+[data-cds="Dialog"],
+[data-cds="Surface"] {
+  --cds-page-bg: var(--cds-surface-2);
+}
+[data-cds="Menu"],
+[data-cds="Popover"],
+[data-cds="Toast"],
+[data-cds="CoachMark"] {
+  --cds-page-bg: var(--cds-surface-popover);
+}
+
+.ground-fill-neutral { --cds-ground-fill: var(--cds-bg-neutral--mix);     --cds-ground-fill-keeps-line: var(--cds-ground-keeps-line); }
+.ground-fill-card    { --cds-ground-fill: var(--cds-fill-card--mix);      --cds-ground-fill-keeps-line: var(--cds-ground-keeps-line); }
+.ground-fill-accent  { --cds-ground-fill: var(--cds-bg-accent--mix);      --cds-ground-fill-keeps-line: var(--cds-ground-keeps-line); }
+.ground-fill-none    { --cds-ground-fill: transparent 0%;                 --cds-ground-fill-keeps-line: var(--cds-ground-keeps-line); }
+
+.cds-painted {
+  background-color: color-mix(in oklab, var(--cds-ground), var(--cds-ground-fill));
+}
+
+.cds-hairline {
+  border-color: var(--cds-border);
+  border-width: var(--cds-ring-hairline);
+}
+
+/* ==========================================================================
+   Base Reset & Typography
+   ========================================================================== */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
   background-color: var(--cds-surface-0);
   color: var(--cds-text-primary);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  letter-spacing: -0.005em;
+  font-family: var(--cds-font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-/* Liquid Glass functional layer */
-.liquid-glass {
-  background: var(--glass-bg);
-  backdrop-filter: blur(24px) saturate(1.4);
-  -webkit-backdrop-filter: blur(24px) saturate(1.4);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+.font-sans {
+  font-family: var(--cds-font-sans);
 }
 
-.liquid-glass-clear {
-  background: var(--glass-bg-clear);
-  backdrop-filter: blur(18px) saturate(1.35);
-  -webkit-backdrop-filter: blur(18px) saturate(1.35);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-shadow);
+/* Claude editorial serif voice — restricted strictly to hero greeting, AI summaries, modal titles */
+.font-voice,
+.font-display {
+  font-family: var(--cds-font-voice);
+  letter-spacing: -0.015em;
 }
 
-/* CDS 15-step spring squish feedback */
-.cds-press {
-  transition: transform 0.38s var(--cds-btn-spring),
-              background-color var(--cds-dur-snap) var(--cds-ease-swift),
-              border-color var(--cds-dur-snap) var(--cds-ease-swift),
-              box-shadow var(--cds-dur-snap) var(--cds-ease-swift),
-              opacity var(--cds-dur-snap) var(--cds-ease-swift);
-}
-.cds-press:active:not(:disabled) {
-  transform: scale(0.965);
+.font-mono,
+.tabular-nums {
+  font-family: var(--cds-font-mono-ui);
+  font-variant-numeric: tabular-nums;
 }
 
-/* CDS focus ring */
-.cds-selected-ring {
-  box-shadow: 0 0 0 2px var(--cds-brand), 0 6px 18px rgba(198, 97, 63, 0.22);
+[data-mode="dark"] .cds-dark-weight-comp {
+  font-variation-settings: "wght" 460;
 }
 
-.cds-multi-ring {
-  box-shadow: 0 0 0 2px rgba(217, 119, 87, 0.72), 0 4px 12px rgba(198, 97, 63, 0.14);
+.cds-icon-optical {
+  margin-bottom: 0.1em;
 }
 
-/* CDS keycap styling */
-kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  background: var(--cds-alpha-1);
-  border: 1px solid var(--cds-alpha-2);
-  color: var(--cds-text-primary);
-  box-shadow: 0 1px 0 var(--cds-alpha-2);
+/* Focus ring strictly uses Blue Accent per §11.3 / §16 */
+:where(button, input, textarea, select, [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: var(--cds-focus-shadow);
 }
 
-/* CDS horizontal scroll edge fade */
-.filmstrip-fade {
-  mask-image: linear-gradient(
-    to right,
-    transparent 0px,
-    black 24px,
-    black calc(100% - 24px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent 0px,
-    black 24px,
-    black calc(100% - 24px),
-    transparent 100%
-  );
-}
-
-@keyframes cds-indeterminate {
-  0% {
-    transform: translateX(-100%);
-  }
-  100% {
-    transform: translateX(300%);
-  }
-}
-
-.cds-progress-bar {
-  animation: cds-indeterminate 1.2s var(--cds-ease-swift) infinite;
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .liquid-glass,
-  .liquid-glass-clear {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background: var(--cds-surface-2);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
-  }
-}
-
+/* Scrollbar styling */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -183,8 +466,331 @@ kbd {
 }
 ::-webkit-scrollbar-thumb {
   background: var(--cds-alpha-2);
-  border-radius: 999px;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--cds-alpha-3);
+  background: var(--cds-alpha-4);
+}
+
+/* ==========================================================================
+   Elevated Overlays & HUD Surfaces (Canvas-over-photo HUDs only)
+   ========================================================================== */
+.liquid-glass {
+  background: color-mix(in srgb, var(--cds-surface-popover) 90%, transparent);
+  backdrop-filter: blur(22px) saturate(1.3);
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  border: var(--cds-ring-hairline) solid var(--cds-border);
+  box-shadow: var(--cds-shadow-lg);
+}
+
+.liquid-glass-clear {
+  background: color-mix(in srgb, var(--cds-surface-popover) 78%, transparent);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  border: var(--cds-ring-hairline) solid var(--cds-border);
+  box-shadow: var(--cds-shadow-md);
+}
+
+.cds-dialog-surface {
+  background: var(--cds-surface-2);
+  border: var(--cds-ring-hairline) solid var(--cds-border);
+  box-shadow: var(--cds-shadow-popover);
+}
+
+.cds-popover-surface {
+  background: var(--cds-surface-popover);
+  border: var(--cds-ring-hairline) solid var(--cds-border);
+  box-shadow: var(--cds-shadow-popover);
+}
+
+.cds-shadow-xs { box-shadow: var(--cds-shadow-xs) !important; }
+.cds-shadow-sm { box-shadow: var(--cds-shadow-sm) !important; }
+.cds-shadow-md { box-shadow: var(--cds-shadow-md) !important; }
+.cds-shadow-lg { box-shadow: var(--cds-shadow-lg) !important; }
+.cds-shadow-popover { box-shadow: var(--cds-shadow-popover) !important; }
+.cds-panel-shadow { box-shadow: var(--cds-panel-shadow) !important; }
+
+/* ==========================================================================
+   Physics & Interactive Primitives (.cds-btn-squish 15-stop spring)
+   ========================================================================== */
+.cds-btn-squish,
+.cds-press {
+  --cds-btn-press-sx: 0.972;
+  --cds-btn-press-sy: 0.972;
+  transform-origin: 50%;
+  transition: transform var(--cds-dur-slow) var(--cds-btn-spring), background-color 140ms var(--cds-ease-swift), color 140ms ease, box-shadow 140ms ease;
+}
+.cds-btn-squish:active:not(:disabled),
+:active:not(:disabled) > .cds-btn-squish,
+.cds-press:active:not(:disabled) {
+  transform: scale(var(--cds-btn-press-sx), var(--cds-btn-press-sy));
+  transition: transform var(--cds-dur-fast) ease-out;
+}
+
+/* Interactive Card (1-Border Rule + nested-button-hover guard) */
+.cds-card-interactive {
+  box-shadow: inset 0 0 0 var(--cds-ring-hairline) var(--cds-border);
+  transition: box-shadow 180ms var(--cds-ease-swift), transform var(--cds-dur-slow) var(--cds-btn-spring), background-color 160ms ease;
+}
+[data-cds="Card"].cds-card-interactive:not(:has([data-cds="Button"]:hover)):hover,
+.cds-card-interactive:hover {
+  box-shadow: inset 0 0 0 var(--cds-ring-hairline) var(--cds-border-strong), var(--cds-shadow-sm);
+}
+.cds-card-interactive:active {
+  transform: scale(0.985);
+}
+
+/* Active selection rings strictly use Blue Accent (#2a78d6 / #86b6ef), never Clay */
+.cds-selected-ring {
+  box-shadow: 0 0 0 2px var(--cds-fill-accent), var(--cds-shadow-md) !important;
+}
+
+.cds-multi-ring {
+  box-shadow: 0 0 0 1.5px var(--cds-border-accent), var(--cds-shadow-xs) !important;
+}
+
+/* Dialog Entrance */
+@keyframes cds-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.982);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.cds-dialog-enter {
+  animation: cds-dialog-in 210ms var(--cds-ease-swift) both;
+}
+
+/* ==========================================================================
+   Official Status Dots, 3-Dot Wave & Shimmer
+   ========================================================================== */
+@keyframes cds-dot-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@keyframes cds-dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.84); }
+}
+@keyframes dframe-clay-breathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.52; transform: scale(0.88); }
+}
+@keyframes timeline-quiet-dot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.38; }
+  30% { transform: translateY(-2.5px); opacity: 1; }
+}
+
+.cds-status-dot,
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.cds-status-dot[data-kind="ready"],
+.status-dot[data-kind="ready"] {
+  background: #34c759;
+}
+.cds-status-dot[data-kind="running"],
+.status-dot[data-kind="running"] {
+  background: var(--cds-fill-brand);
+  animation: cds-dot-blink 1.2s ease-in-out infinite;
+}
+.cds-status-dot[data-kind="clay"],
+.status-dot[data-kind="clay"] {
+  background: var(--cds-clay);
+  animation: dframe-clay-breathe 3s ease-in-out infinite;
+}
+.cds-status-dot[data-kind="pulse"],
+.status-dot[data-kind="pulse"],
+.cds-dot-pulse {
+  background: var(--cds-fill-brand);
+  animation: cds-dot-pulse 1.8s infinite;
+}
+.cds-status-dot[data-kind="accent"],
+.status-dot[data-kind="accent"] {
+  background: var(--cds-fill-accent);
+}
+.cds-status-dot[data-kind="error"],
+.status-dot[data-kind="error"] {
+  background: var(--cds-fill-danger);
+}
+
+.timeline-quiet-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+}
+.timeline-quiet-dots > span {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: timeline-quiet-dot 1.9s var(--cds-ease-pulse) infinite;
+}
+.timeline-quiet-dots > span:nth-child(2) { animation-delay: 0.2s; }
+.timeline-quiet-dots > span:nth-child(3) { animation-delay: 0.4s; }
+
+/* V5.13 9-Stop Bell Shimmer (40%..60% crisp gaussian bell peak) */
+@keyframes cds-shimmer-shine {
+  from { background-position: 100% 50%; }
+  to   { background-position: 0% 50%; }
+}
+.cds-shimmer-text {
+  background-image: linear-gradient(
+    90deg,
+    var(--cds-text-muted) 0%,
+    var(--cds-text-muted) 40%,
+    color-mix(in srgb, var(--cds-neutral-900) 20%, var(--cds-text-muted)) 43%,
+    color-mix(in srgb, var(--cds-neutral-900) 60%, var(--cds-text-muted)) 46%,
+    var(--cds-neutral-900) 50%,
+    color-mix(in srgb, var(--cds-neutral-900) 60%, var(--cds-text-muted)) 54%,
+    color-mix(in srgb, var(--cds-neutral-900) 20%, var(--cds-text-muted)) 57%,
+    var(--cds-text-muted) 60%,
+    var(--cds-text-muted) 100%
+  );
+  background-size: 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: cds-shimmer-shine 2.4s linear infinite;
+}
+
+/* Progress Bars & 1.1s Linear Sweep */
+@keyframes cds-indeterminate {
+  0%   { transform: translateX(-110%); }
+  100% { transform: translateX(340%); }
+}
+.cds-progress-bar {
+  animation: cds-indeterminate 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+@keyframes cds-progress-sweep {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
+}
+.cds-progress-sweep {
+  position: relative;
+  overflow: hidden;
+}
+.cds-progress-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.32), transparent);
+  animation: cds-progress-sweep 1.1s linear infinite;
+}
+
+/* ==========================================================================
+   Sticky Edge Scroll Hairline Divider (16.2: zero-line at rest, hairline on scroll)
+   ========================================================================== */
+@property --cds-sticky-edge-active { syntax: "<number>"; inherits: true; initial-value: 0; }
+@property --cds-sticky-edge-start  { syntax: "<number>"; inherits: true; initial-value: 0; }
+
+@keyframes cds-sticky-edge-start {
+  0% { --cds-sticky-edge-start: 0; }
+  to { --cds-sticky-edge-start: 1; }
+}
+@keyframes cds-sticky-edge-on {
+  0%, 100% { --cds-sticky-edge-active: 1; }
+}
+
+.sticky-edge-start {
+  position: relative;
+}
+.sticky-edge-start::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: var(--cds-ring-hairline);
+  background-color: var(--cds-border);
+  opacity: calc(var(--cds-sticky-edge-start) * var(--cds-sticky-edge-active));
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+@supports (animation-timeline: scroll()) {
+  .cds-sticky-scroller {
+    scroll-timeline: --cds-sticky-scroll y;
+  }
+  .cds-sticky-scroller .sticky-edge-start {
+    animation-name: cds-sticky-edge-start, cds-sticky-edge-on;
+    animation-timeline: --cds-sticky-scroll, --cds-sticky-scroll;
+    animation-range: 0px 12px, 0px 100%;
+    animation-fill-mode: both, none;
+  }
+}
+
+/* ==========================================================================
+   CSS Scroll-Driven Scroll Fade Masks
+   ========================================================================== */
+@property --cds-scroll-fade-top-raw    { syntax: "<length>"; inherits: false; initial-value: 0; }
+@property --cds-scroll-fade-bottom-raw { syntax: "<length>"; inherits: false; initial-value: 0; }
+@property --cds-scroll-fade-left-raw   { syntax: "<length>"; inherits: false; initial-value: 0; }
+@property --cds-scroll-fade-right-raw  { syntax: "<length>"; inherits: false; initial-value: 0; }
+@property --cds-scroll-fade-y-active   { syntax: "<number>"; inherits: false; initial-value: 0; }
+@property --cds-scroll-fade-x-active   { syntax: "<number>"; inherits: false; initial-value: 0; }
+
+@keyframes cds-scroll-fade-top    { 0% { --cds-scroll-fade-top-raw: 0px; } to { --cds-scroll-fade-top-raw: var(--cds-scroll-fade-size); } }
+@keyframes cds-scroll-fade-bottom { 0% { --cds-scroll-fade-bottom-raw: var(--cds-scroll-fade-size); } to { --cds-scroll-fade-bottom-raw: 0px; } }
+@keyframes cds-scroll-fade-left   { 0% { --cds-scroll-fade-left-raw: 0px; } to { --cds-scroll-fade-left-raw: var(--cds-scroll-fade-size); } }
+@keyframes cds-scroll-fade-right  { 0% { --cds-scroll-fade-right-raw: var(--cds-scroll-fade-size); } to { --cds-scroll-fade-right-raw: 0px; } }
+@keyframes cds-scroll-fade-y-on   { 0%, 100% { --cds-scroll-fade-y-active: 1; } }
+@keyframes cds-scroll-fade-x-on   { 0%, 100% { --cds-scroll-fade-x-active: 1; } }
+
+.cds-scroll-fade-y,
+.scroll-fade-y {
+  scroll-padding-block: 12px;
+}
+.cds-scroll-fade-x,
+.scroll-fade-x {
+  scroll-padding-inline: 12px;
+}
+
+@supports (animation-timeline: scroll()) {
+  .cds-scroll-fade-y,
+  .scroll-fade-y {
+    animation-name: cds-scroll-fade-top, cds-scroll-fade-bottom, cds-scroll-fade-y-on;
+    animation-duration: auto;
+    animation-timing-function: linear;
+    animation-fill-mode: both, both, none;
+    animation-timeline: scroll(self block);
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      #000 calc(var(--cds-scroll-fade-top-raw) * var(--cds-scroll-fade-y-active)),
+      #000 calc(100% - var(--cds-scroll-fade-bottom-raw) * var(--cds-scroll-fade-y-active)),
+      transparent
+    );
+  }
+  .cds-scroll-fade-x,
+  .scroll-fade-x {
+    animation-name: cds-scroll-fade-left, cds-scroll-fade-right, cds-scroll-fade-x-on;
+    animation-duration: auto;
+    animation-timing-function: linear;
+    animation-fill-mode: both, both, none;
+    animation-timeline: scroll(self inline);
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 calc(var(--cds-scroll-fade-left-raw) * var(--cds-scroll-fade-x-active)),
+      #000 calc(100% - var(--cds-scroll-fade-right-raw) * var(--cds-scroll-fade-x-active)),
+      transparent
+    );
+  }
+}
+
+/* Accessibility: Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

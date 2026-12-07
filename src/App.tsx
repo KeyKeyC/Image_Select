@@ -12,6 +12,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ArrowDownUp,
   BookOpen,
+  Bot,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -19,11 +20,13 @@ import {
   FolderKanban,
   FolderOpen,
   FolderOutput,
+  HardDriveDownload,
   HelpCircle,
   Loader2,
   Moon,
   PanelLeft,
   PanelRight,
+  Presentation,
   Redo2,
   RotateCcw,
   Search,
@@ -35,43 +38,91 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import {
+  AiAssistantModal,
+  DEFAULT_AI_CONFIG,
+  isAiConfigReady,
+  normalizeAiConfig,
+} from "./components/AiAssistantModal";
+import { ClientPresentationView } from "./components/ClientPresentationView";
 import { CompareView } from "./components/CompareView";
 import { ContextMenu, type ContextMenuState } from "./components/ContextMenu";
 import { ExtractModal, type ExtractScope } from "./components/ExtractModal";
 import { Filmstrip } from "./components/Filmstrip";
+import {
+  clearFocusOverlayCaches,
+  FocusImageStage,
+  FocusToolbarControls,
+  getOrFetchFocusCropUrl,
+  type PeakingColor,
+  type PeakingSensitivity,
+} from "./components/FocusImageStage";
 import { GridView } from "./components/GridView";
+import { IngestModal } from "./components/IngestModal";
 import { InspectorPanel } from "./components/InspectorPanel";
+import { CdsButton } from "./components/CdsButton";
 import { SegmentedControl } from "./components/SegmentedControl";
 import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
 import { ToggleSwitch } from "./components/ToggleSwitch";
+import { TrashConfirmModal } from "./components/TrashConfirmModal";
 import {
   TutorialOverlay,
   type TutorialLiveStatus,
 } from "./components/TutorialOverlay";
 import { clearThumbUrlCache } from "./components/MediaThumb";
+import {
+  buildGridDisplayEntries,
+  detectBurstGroups,
+} from "./utils/burst";
+import { EXPOSURE_BOOST_FILTER, getColorLabelMeta } from "./utils/labels";
 import { MOD_KEY } from "./utils/platform";
 import type {
+  AiApplyMode,
+  AiBatchResult,
+  AiBurstPickResult,
+  AiConfig,
+  AiProgress,
+  AiReviewItemResult,
   CacheStats,
+  ColorLabel,
+  ExposureBoost,
   ExtractProgress,
   ExtractResult,
+  FocusOverlayData,
   FolderLayout,
   HistoryEntry as FolderHistoryEntry,
+  IngestPrefs,
   LibraryStore,
   MediaItem,
   MediaStatus,
   MediaTypeFilter,
   Project,
+  SharpnessScore,
   SortDir,
   SortKey,
   StatusFilter,
   ThemeMode,
+  TrashResult,
   ViewMode,
 } from "./types";
 
 const RECENT_DIRS_KEY = "image_select_recent_dirs";
 const TUTORIAL_DONE_KEY = "image_select_tutorial_done";
+const DEFAULT_INGEST_PREFS: IngestPrefs = {
+  target_dir: "",
+  backup_dir: "",
+  enable_backup: false,
+  layout: "date_project",
+  incremental_skip: true,
+  verify_after_copy: false,
+  open_after_ingest: true,
+  rename_template: "keep_original",
+  creator: "",
+  rights: "",
+  headline: "",
+};
 const NAME_COLLATOR = new Intl.Collator("zh-CN", {
   numeric: true,
   sensitivity: "base",
@@ -94,8 +145,14 @@ function buildChangePayloads(
       raw_path: i.raw_path,
       video_path: i.video_path,
       status: i.status,
+      rating: i.rating ?? 0,
+      color_label: i.color_label ?? "",
       tags: i.tags,
       description: i.description,
+      camera: i.camera ?? null,
+      lens: i.lens ?? null,
+      focal_length: i.focal_length ?? null,
+      date_taken: i.date_taken ?? null,
       modified_ms: i.modified_ms,
     }));
 }
@@ -116,6 +173,12 @@ interface HistoryEntry {
   nextStatus: MediaStatus;
   prevTags: string[];
   nextTags: string[];
+  prevRating?: number;
+  nextRating?: number;
+  prevColor?: ColorLabel;
+  nextColor?: ColorLabel;
+  prevDescription?: string;
+  nextDescription?: string;
 }
 
 const DRAG_DEADZONE = 4;
@@ -158,6 +221,8 @@ export default function App() {
   const rootDir = activePaths[0] ?? "";
   const [recursive, setRecursive] = useState<boolean>(false);
   const [items, setItems] = useState<MediaItem[]>([]);
+  const itemsRef = useRef<MediaItem[]>(items);
+  itemsRef.current = items;
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
@@ -165,6 +230,11 @@ export default function App() {
   const [typeFilter, setTypeFilter] = useState<MediaTypeFilter>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [ratingFilter, setRatingFilter] = useState<number>(0);
+  const [colorFilter, setColorFilter] = useState<ColorLabel>("");
+  const [cameraFilter, setCameraFilter] = useState<string>("");
+  const [lensFilter, setLensFilter] = useState<string>("");
+  const [dateFilter, setDateFilter] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [ftsIds, setFtsIds] = useState<Set<string> | null>(null);
 
@@ -197,8 +267,59 @@ export default function App() {
     origY: number;
   }>({ active: false, moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
 
-  // Extract modal state
+  // Extract & Ingest & AI modal state
   const [showExtractModal, setShowExtractModal] = useState<boolean>(false);
+  const [showIngestModal, setShowIngestModal] = useState<boolean>(false);
+  const [showAiModal, setShowAiModal] = useState<boolean>(false);
+  const [aiModalInitialTab, setAiModalInitialTab] = useState<
+    "review" | "config"
+  >("review");
+  const [aiRunning, setAiRunning] = useState<boolean>(false);
+  const [aiProgress, setAiProgress] = useState<AiProgress | null>(null);
+  const [aiResultsMap, setAiResultsMap] = useState<
+    Record<string, AiReviewItemResult>
+  >({});
+  const [aiBurstPick, setAiBurstPick] = useState<AiBurstPickResult | null>(null);
+  const [aiBurstLoading, setAiBurstLoading] = useState<boolean>(false);
+
+  // Focus Peaking + AF Point + Zebra + Exposure Preview Boost state
+  const [focusAssistOn, setFocusAssistOn] = useState<boolean>(false);
+  const [showFocusPeaking, setShowFocusPeaking] = useState<boolean>(true);
+  const [showAfBoxes, setShowAfBoxes] = useState<boolean>(true);
+  const [peakingColor, setPeakingColor] = useState<PeakingColor>("red");
+  const [peakingSensitivity, setPeakingSensitivity] =
+    useState<PeakingSensitivity>("medium");
+  const [showExposureZebra, setShowExposureZebra] = useState<boolean>(false);
+  const [exposureBoost, setExposureBoost] = useState<ExposureBoost>(0);
+  const [showLoupe, setShowLoupe] = useState<boolean>(false);
+  const [showCloseupStrip, setShowCloseupStrip] = useState<boolean>(false);
+  const [closeupUrl, setCloseupUrl] = useState<string | null>(null);
+  const [clientMode, setClientMode] = useState<boolean>(false);
+  const [pendingTrashItems, setPendingTrashItems] = useState<MediaItem[] | null>(
+    null
+  );
+  const [trashing, setTrashing] = useState<boolean>(false);
+  const [burstStackingOn, setBurstStackingOn] = useState<boolean>(false);
+  const [expandedBursts, setExpandedBursts] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [sharpnessMap, setSharpnessMap] = useState<
+    Record<string, SharpnessScore>
+  >({});
+  const [analyzingSharpness, setAnalyzingSharpness] = useState<boolean>(false);
+  const gridColsRef = useRef<number>(4);
+  const [activeFocusMeta, setActiveFocusMeta] =
+    useState<FocusOverlayData | null>(null);
+
+  const cyclePeakingSensitivity = useCallback(() => {
+    setPeakingSensitivity((prev) =>
+      prev === "medium" ? "high" : prev === "high" ? "low" : "medium"
+    );
+  }, []);
+
+  const cycleExposureBoost = useCallback(() => {
+    setExposureBoost((prev) => (prev === 0 ? 1 : prev === 1 ? 2 : 0));
+  }, []);
   const [extractScope, setExtractScope] = useState<ExtractScope>("keep_all");
   const [extractDir, setExtractDir] = useState<string>("");
   const [extractMode, setExtractMode] = useState<"copy" | "move">("copy");
@@ -422,11 +543,33 @@ export default function App() {
   );
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    const root = document.documentElement;
+    root.classList.add("cds-root");
+    root.setAttribute("data-mode", theme);
+    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-density", "comfortable");
+    root.setAttribute("data-platform", "desktop");
+    root.classList.toggle("dark", theme === "dark");
     try {
       localStorage.setItem("image_select_theme", theme);
     } catch {}
   }, [theme]);
+
+  useEffect(() => {
+    const syncActive = () => {
+      document.documentElement.setAttribute(
+        "data-window-active",
+        document.hasFocus() ? "true" : "false"
+      );
+    };
+    syncActive();
+    window.addEventListener("focus", syncActive);
+    window.addEventListener("blur", syncActive);
+    return () => {
+      window.removeEventListener("focus", syncActive);
+      window.removeEventListener("blur", syncActive);
+    };
+  }, []);
 
   const resetZoom = useCallback(() => {
     setScale(1);
@@ -448,17 +591,64 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [searchQuery, activePaths]);
 
-  // Listen to extract-progress events
+  // Listen to extract-progress and ai-review-progress events
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenExtract: (() => void) | undefined;
+    let unlistenAi: (() => void) | undefined;
     listen<ExtractProgress>("extract-progress", (ev) => {
       setExtractProgress(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      unlistenExtract = fn;
+    });
+    listen<AiProgress>("ai-review-progress", (ev) => {
+      setAiProgress(ev.payload);
+    }).then((fn) => {
+      unlistenAi = fn;
     });
     return () => {
-      unlisten?.();
+      unlistenExtract?.();
+      unlistenAi?.();
     };
+  }, []);
+
+  const cameraOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      if (item.camera?.trim()) set.add(item.camera.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
+  const lensOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      const label = item.lens?.trim() || item.focal_length?.trim();
+      if (label) set.add(label);
+    }
+    return Array.from(set).sort((a, b) => NAME_COLLATOR.compare(a, b));
+  }, [items]);
+
+  const dateOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      const raw = item.date_taken?.trim();
+      if (raw && raw.length >= 10) {
+        set.add(raw.slice(0, 10).replace(/:/g, "-"));
+      }
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [items]);
+
+  const resetAllFilters = useCallback(() => {
+    setTypeFilter("all");
+    setStatusFilter("all");
+    setTagFilter(null);
+    setRatingFilter(0);
+    setColorFilter("");
+    setCameraFilter("");
+    setLensFilter("");
+    setDateFilter("");
+    setSearchQuery("");
   }, []);
 
   const filteredItems = useMemo(() => {
@@ -467,6 +657,19 @@ export default function App() {
       if (typeFilter !== "all" && item.media_type !== typeFilter) return false;
       if (statusFilter !== "all" && item.status !== statusFilter) return false;
       if (tagFilter && !item.tags.includes(tagFilter)) return false;
+      if (ratingFilter > 0 && (item.rating ?? 0) < ratingFilter) return false;
+      if (colorFilter !== "" && (item.color_label ?? "") !== colorFilter) {
+        return false;
+      }
+      if (cameraFilter && item.camera?.trim() !== cameraFilter) return false;
+      if (lensFilter) {
+        const label = item.lens?.trim() || item.focal_length?.trim() || "";
+        if (label !== lensFilter) return false;
+      }
+      if (dateFilter) {
+        const dt = item.date_taken?.trim().slice(0, 10).replace(/:/g, "-") ?? "";
+        if (dt !== dateFilter) return false;
+      }
       if (q) {
         if (ftsIds) {
           if (!ftsIds.has(item.id)) return false;
@@ -487,6 +690,8 @@ export default function App() {
         cmp = NAME_COLLATOR.compare(a.base_name, b.base_name);
       } else if (sortKey === "modified") {
         cmp = a.modified_ms - b.modified_ms;
+      } else if (sortKey === "rating") {
+        cmp = (a.rating ?? 0) - (b.rating ?? 0);
       } else {
         cmp = a.file_size - b.file_size;
       }
@@ -500,11 +705,37 @@ export default function App() {
     typeFilter,
     statusFilter,
     tagFilter,
+    ratingFilter,
+    colorFilter,
+    cameraFilter,
+    lensFilter,
+    dateFilter,
     searchQuery,
     ftsIds,
     sortKey,
     sortDir,
   ]);
+
+  const burstInfo = useMemo(() => detectBurstGroups(items), [items]);
+
+  const displayGridEntries = useMemo(
+    () =>
+      buildGridDisplayEntries(
+        filteredItems,
+        burstStackingOn,
+        expandedBursts,
+        burstInfo.byItemId,
+        sharpnessMap
+      ),
+    [filteredItems, burstStackingOn, expandedBursts, burstInfo.byItemId, sharpnessMap]
+  );
+
+  const visibleBurstGroupCount = useMemo(() => {
+    const filteredSet = new Set(filteredItems.map((i) => i.id));
+    return burstInfo.groups.filter(
+      (g) => g.items.filter((m) => filteredSet.has(m.id)).length >= 2
+    ).length;
+  }, [burstInfo.groups, filteredItems]);
 
   const activeIndex = useMemo(() => {
     if (filteredItems.length === 0) return -1;
@@ -573,6 +804,7 @@ export default function App() {
     try {
       await invoke("clear_cache");
       clearThumbUrlCache();
+      clearFocusOverlayCaches();
       setRawPreviewMap({});
       refreshCacheStats();
       showToast("预览缓存已清理");
@@ -634,6 +866,16 @@ export default function App() {
             : `${cleaned[0]}_Selected`
         );
         setTagFilter(null);
+        setRatingFilter(0);
+        setColorFilter("");
+        setCameraFilter("");
+        setLensFilter("");
+        setDateFilter("");
+        setExpandedBursts({});
+        setSharpnessMap({});
+        setAiResultsMap({});
+        setAiBurstPick(null);
+        setBurstStackingOn(false);
         setUndoStack([]);
         setRedoStack([]);
         resetZoom();
@@ -1025,6 +1267,31 @@ export default function App() {
     }
   }, [viewMode, activeIndex, filteredItems, rawPreviewMap]);
 
+  // Fetch 1:1 native pixel focus close-up crop strip when toggled ON in Single View
+  useEffect(() => {
+    if (
+      viewMode !== "single" ||
+      !showCloseupStrip ||
+      !activeItem ||
+      activeItem.media_type !== "image" ||
+      (!activeItem.jpg_path && !activeItem.raw_path)
+    ) {
+      setCloseupUrl(null);
+      return;
+    }
+    let cancelled = false;
+    getOrFetchFocusCropUrl(activeItem.jpg_path, activeItem.raw_path)
+      .then((url) => {
+        if (!cancelled) setCloseupUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setCloseupUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, showCloseupStrip, activeItem]);
+
   const goRelative = useCallback(
     (delta: number) => {
       if (filteredItems.length === 0) return;
@@ -1040,6 +1307,267 @@ export default function App() {
     [filteredItems, activeIndex, resetZoom]
   );
 
+  const moveGridSelection = useCallback(
+    (delta: number) => {
+      if (displayGridEntries.length === 0) return;
+      const curIdx = displayGridEntries.findIndex(
+        (e) =>
+          e.item.id === selectedId ||
+          e.burstMembers.some((m) => m.id === selectedId)
+      );
+      const baseIdx = curIdx >= 0 ? curIdx : 0;
+      const nextIdx = Math.max(
+        0,
+        Math.min(displayGridEntries.length - 1, baseIdx + delta)
+      );
+      const targetId = displayGridEntries[nextIdx].item.id;
+      setSelectedId(targetId);
+      setSelectedIds([targetId]);
+    },
+    [displayGridEntries, selectedId]
+  );
+
+  const handleAnalyzeBurstSharpness = useCallback(async () => {
+    const candidates = burstInfo.groups.flatMap((g) => g.items);
+    const list = candidates.length > 0 ? candidates : filteredItems.filter((i) => i.media_type === "image");
+    const pending = list
+      .filter((i) => !sharpnessMap[i.id])
+      .slice(0, 80)
+      .map((i) => ({
+        id: i.id,
+        jpg_path: i.jpg_path,
+        raw_path: i.raw_path,
+      }));
+    if (pending.length === 0) {
+      showToast("所有连拍画面的清晰度已分析完成");
+      return;
+    }
+    setAnalyzingSharpness(true);
+    try {
+      const scores = await invoke<SharpnessScore[]>("analyze_sharpness_batch", {
+        items: pending,
+      });
+      setSharpnessMap((prev) => {
+        const next = { ...prev };
+        for (const s of scores) next[s.id] = s;
+        return next;
+      });
+      showToast(
+        burstInfo.groups.length > 0
+          ? `已完成 ${scores.length} 张照片锐度评分，👑 已标注各连拍最佳清晰帧`
+          : `已完成 ${scores.length} 张照片锐度分析`
+      );
+    } catch (err) {
+      showToast(`锐度分析失败: ${String(err)}`);
+    } finally {
+      setAnalyzingSharpness(false);
+    }
+  }, [burstInfo.groups, filteredItems, sharpnessMap, showToast]);
+
+  const handleCompareBurst = useCallback(
+    (members: MediaItem[]) => {
+      if (members.length < 2) return;
+      const picked = members.slice(0, 4);
+      setSelectedIds(picked.map((m) => m.id));
+      setSelectedId(picked[0].id);
+      setViewMode("compare");
+      const missing = picked
+        .filter((i) => !sharpnessMap[i.id])
+        .map((i) => ({ id: i.id, jpg_path: i.jpg_path, raw_path: i.raw_path }));
+      if (missing.length > 0) {
+        invoke<SharpnessScore[]>("analyze_sharpness_batch", { items: missing })
+          .then((scores) => {
+            setSharpnessMap((prev) => {
+              const next = { ...prev };
+              for (const s of scores) next[s.id] = s;
+              return next;
+            });
+          })
+          .catch(() => {});
+      }
+    },
+    [sharpnessMap]
+  );
+
+  const handleApplyAiResults = useCallback(
+    (results: AiReviewItemResult[]) => {
+      const validMap = new Map(
+        results.filter((r) => !r.error).map((r) => [r.id, r])
+      );
+      if (validMap.size === 0) return;
+
+      const latestItems = itemsRef.current;
+      const entries: HistoryEntry[] = [];
+      const changedIds: string[] = [];
+
+      const nextItems = latestItems.map((item) => {
+        const res = validMap.get(item.id);
+        if (!res) return item;
+
+        const nextRating =
+          res.rating >= 1 && res.rating <= 5 ? res.rating : item.rating ?? 0;
+        const nextStatus: MediaStatus =
+          res.recommended_status === "keep" ||
+          res.recommended_status === "reject"
+            ? res.recommended_status
+            : item.status;
+
+        const tagSet = new Set(item.tags);
+        for (const t of res.tags) {
+          const clean = t.trim();
+          if (clean) tagSet.add(clean);
+        }
+        const nextTags = Array.from(tagSet);
+
+        const issueText =
+          res.issues.length > 0 ? ` (${res.issues.join("、")})` : "";
+        const aiLine = `[AI] ${res.summary}${issueText}`.trim();
+        let nextDescription = item.description;
+        if (!item.description.trim()) {
+          nextDescription = aiLine;
+        } else if (!item.description.includes("[AI]")) {
+          nextDescription = `${item.description.trim()}\n${aiLine}`;
+        }
+
+        const tagsChanged =
+          nextTags.length !== item.tags.length ||
+          nextTags.some((t, idx) => t !== item.tags[idx]);
+        if (
+          nextRating === (item.rating ?? 0) &&
+          nextStatus === item.status &&
+          !tagsChanged &&
+          nextDescription === item.description
+        ) {
+          return item;
+        }
+
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus,
+          prevTags: item.tags,
+          nextTags,
+          prevRating: item.rating ?? 0,
+          nextRating,
+          prevDescription: item.description,
+          nextDescription,
+        });
+        changedIds.push(item.id);
+        return {
+          ...item,
+          status: nextStatus,
+          rating: nextRating,
+          tags: nextTags,
+          description: nextDescription,
+        };
+      });
+
+      if (entries.length > 0) {
+        setUndoStack((prev) => [...prev.slice(-49), entries]);
+        setRedoStack([]);
+        setItems(nextItems);
+        persistChanges(nextItems, changedIds);
+        showToast(`已将 ${entries.length} 项 AI 建议应用到图库（${MOD_KEY}+Z 可撤销）`);
+      } else {
+        showToast("当前建议内容与图库一致");
+      }
+    },
+    [persistChanges, showToast]
+  );
+
+  const handleRunAiBatch = useCallback(
+    async (targets: MediaItem[], applyMode: AiApplyMode) => {
+      const cfg = normalizeAiConfig(libraryRef.current.ai_config ?? DEFAULT_AI_CONFIG);
+      const reviewTargets = targets.filter(
+        (i) => i.media_type === "image" || i.media_type === "video"
+      );
+      if (reviewTargets.length === 0) {
+        showToast("暂无可分析的图片或视频素材");
+        return;
+      }
+      setAiRunning(true);
+      setAiProgress(null);
+      try {
+        const res = await invoke<AiBatchResult>("ai_review_batch", {
+          config: cfg,
+          items: reviewTargets.map((i) => ({
+            id: i.id,
+            base_name: i.base_name,
+            media_type: i.media_type,
+            jpg_path: i.jpg_path,
+            raw_path: i.raw_path,
+            video_path: i.video_path,
+            sharpness_score: sharpnessMap[i.id]?.score ?? null,
+          })),
+        });
+        setAiResultsMap((prev) => {
+          const next = { ...prev };
+          for (const row of res.results) {
+            next[row.id] = row;
+          }
+          return next;
+        });
+
+        if (applyMode === "auto_apply" && res.succeeded > 0) {
+          handleApplyAiResults(res.results);
+        } else if (res.cancelled) {
+          showToast(`已中止 AI 分析（已完成 ${res.succeeded} 项）`);
+        } else if (res.failed > 0 && res.succeeded === 0) {
+          const firstErr = res.results.find((r) => r.error)?.error || "接口返回异常";
+          showToast(`AI 分析失败: ${firstErr}`);
+        } else {
+          showToast(
+            `AI 评片完成：成功 ${res.succeeded} 项${res.failed > 0 ? `，失败 ${res.failed} 项` : ""}`
+          );
+        }
+      } catch (err) {
+        showToast(`AI 调用失败: ${String(err)}`);
+      } finally {
+        setAiRunning(false);
+      }
+    },
+    [sharpnessMap, handleApplyAiResults, showToast]
+  );
+
+  const handleRunAiBurstPick = useCallback(
+    async (targets: MediaItem[]) => {
+      const cfg = libraryRef.current.ai_config ?? DEFAULT_AI_CONFIG;
+      if (!isAiConfigReady(cfg)) {
+        setAiModalInitialTab("config");
+        setShowAiModal(true);
+        showToast("请先配置 AI 模型接口后再使用 AI 连拍优选");
+        return;
+      }
+      const images = targets.filter((i) => i.media_type === "image").slice(0, 6);
+      if (images.length < 2) return;
+      setAiBurstLoading(true);
+      try {
+        const res = await invoke<AiBurstPickResult>("ai_pick_best_in_burst", {
+          config: cfg,
+          items: images.map((i) => ({
+            id: i.id,
+            base_name: i.base_name,
+            jpg_path: i.jpg_path,
+            raw_path: i.raw_path,
+            sharpness_score: sharpnessMap[i.id]?.score ?? null,
+          })),
+        });
+        setAiBurstPick(res);
+        const winner = images.find((i) => i.id === res.best_id);
+        showToast(
+          winner
+            ? `🤖 AI 优选推荐：${winner.base_name}`
+            : "已完成 AI 连拍优选"
+        );
+      } catch (err) {
+        showToast(`AI 连拍优选失败: ${String(err)}`);
+      } finally {
+        setAiBurstLoading(false);
+      }
+    },
+    [sharpnessMap, showToast]
+  );
+
   const pushUndo = useCallback((entries: HistoryEntry[]) => {
     if (entries.length === 0) return;
     setUndoStack((prev) => [...prev.slice(-49), entries]);
@@ -1053,7 +1581,18 @@ export default function App() {
     const nextItems = items.map((item) => {
       const entry = map.get(item.id);
       return entry
-        ? { ...item, status: entry.prevStatus, tags: entry.prevTags }
+        ? {
+            ...item,
+            status: entry.prevStatus,
+            tags: entry.prevTags,
+            rating: entry.prevRating !== undefined ? entry.prevRating : item.rating,
+            color_label:
+              entry.prevColor !== undefined ? entry.prevColor : item.color_label,
+            description:
+              entry.prevDescription !== undefined
+                ? entry.prevDescription
+                : item.description,
+          }
         : item;
     });
     setItems(nextItems);
@@ -1073,7 +1612,18 @@ export default function App() {
     const nextItems = items.map((item) => {
       const entry = map.get(item.id);
       return entry
-        ? { ...item, status: entry.nextStatus, tags: entry.nextTags }
+        ? {
+            ...item,
+            status: entry.nextStatus,
+            tags: entry.nextTags,
+            rating: entry.nextRating !== undefined ? entry.nextRating : item.rating,
+            color_label:
+              entry.nextColor !== undefined ? entry.nextColor : item.color_label,
+            description:
+              entry.nextDescription !== undefined
+                ? entry.nextDescription
+                : item.description,
+          }
         : item;
     });
     setItems(nextItems);
@@ -1126,6 +1676,114 @@ export default function App() {
       resetZoom,
     ]
   );
+
+  const updateItemsRating = useCallback(
+    (targetIds: string[], rating: number) => {
+      const clamped = Math.max(0, Math.min(5, rating));
+      const idSet = new Set(targetIds);
+      const entries: HistoryEntry[] = [];
+      const nextItems = items.map((item) => {
+        if (!idSet.has(item.id) || (item.rating ?? 0) === clamped) return item;
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: item.status,
+          prevTags: item.tags,
+          nextTags: item.tags,
+          prevRating: item.rating ?? 0,
+          nextRating: clamped,
+        });
+        return { ...item, rating: clamped };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, targetIds);
+      }
+    },
+    [items, pushUndo, persistChanges]
+  );
+
+  const updateItemsColorLabel = useCallback(
+    (targetIds: string[], color: ColorLabel) => {
+      const idSet = new Set(targetIds);
+      const entries: HistoryEntry[] = [];
+      const nextItems = items.map((item) => {
+        if (!idSet.has(item.id) || (item.color_label ?? "") === color) {
+          return item;
+        }
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: item.status,
+          prevTags: item.tags,
+          nextTags: item.tags,
+          prevColor: item.color_label ?? "",
+          nextColor: color,
+        });
+        return { ...item, color_label: color };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, targetIds);
+      }
+    },
+    [items, pushUndo, persistChanges]
+  );
+
+  const handleConfirmTrash = useCallback(async () => {
+    if (!pendingTrashItems || pendingTrashItems.length === 0) return;
+    setTrashing(true);
+    try {
+      await flushPendingSaves();
+      const targets = pendingTrashItems.map((i) => ({
+        id: i.id,
+        root_dir: i.root_dir || rootDir,
+        dir_path: i.dir_path,
+        jpg_path: i.jpg_path,
+        raw_path: i.raw_path,
+        video_path: i.video_path,
+      }));
+      const res = await invoke<TrashResult>("move_items_to_trash", { targets });
+      const trashedSet = new Set(res.trashed_ids);
+      const remaining = items.filter((i) => !trashedSet.has(i.id));
+      setItems(remaining);
+      setSelectedIds((prev) => prev.filter((id) => !trashedSet.has(id)));
+      setSelectedId((prev) =>
+        prev && !trashedSet.has(prev) ? prev : remaining[0]?.id ?? null
+      );
+      if (
+        statusFilter === "reject" &&
+        remaining.length > 0 &&
+        remaining.every((i) => i.status !== "reject")
+      ) {
+        setStatusFilter("all");
+      }
+      syncHistoryProgress(activePaths, remaining, false, true);
+      setPendingTrashItems(null);
+      if (res.errors.length > 0) {
+        showToast(`部分移入回收站失败 (${res.errors.length})：${res.errors[0]}`);
+      } else {
+        showToast(
+          `已将 ${res.trashed_ids.length} 组素材（${res.trashed_files} 个文件）移入回收站`
+        );
+      }
+    } catch (err) {
+      showToast(`移入回收站失败: ${String(err)}`);
+    } finally {
+      setTrashing(false);
+    }
+  }, [
+    pendingTrashItems,
+    flushPendingSaves,
+    rootDir,
+    items,
+    statusFilter,
+    activePaths,
+    syncHistoryProgress,
+    showToast,
+  ]);
 
   const handleAddTag = useCallback(
     (ids: string[], tag: string) => {
@@ -1336,6 +1994,13 @@ export default function App() {
         if (e.key === "Escape" && !extracting) setShowExtractModal(false);
         return;
       }
+      if (pendingTrashItems) {
+        if (e.key === "Escape" && !trashing) setPendingTrashItems(null);
+        return;
+      }
+      if (showIngestModal || showAiModal) {
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         if (e.key === "Escape") {
@@ -1344,10 +2009,57 @@ export default function App() {
         return;
       }
 
+      if (clientMode) {
+        if (e.key === "Tab" || e.key === "Escape") {
+          e.preventDefault();
+          setClientMode(false);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          goRelative(1);
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          goRelative(-1);
+        } else if (
+          (e.key === "p" || e.key === "P" || e.key === "1") &&
+          activeItem
+        ) {
+          e.preventDefault();
+          updateItemsStatus(
+            [activeItem.id],
+            activeItem.status === "keep" ? "pending" : "keep",
+            false
+          );
+        }
+        return;
+      }
+
+      if (e.key === "Tab" && filteredItems.length > 0) {
+        e.preventDefault();
+        setClientMode(true);
+        return;
+      }
+
       if (e.key === "?" || (e.shiftKey && e.key === "/")) {
         e.preventDefault();
         setShowShortcuts(true);
         return;
+      }
+
+      if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const starTargetIds =
+          selectedIds.length > 1
+            ? selectedIds
+            : activeItem
+            ? [activeItem.id]
+            : [];
+        const codeMatch = /^Digit([0-5])$/.exec(e.code);
+        if (codeMatch && starTargetIds.length > 0) {
+          e.preventDefault();
+          const num = Number(codeMatch[1]);
+          updateItemsRating(starTargetIds, num);
+          showToast(num === 0 ? "已清除星级" : `已设为 ${num}★`);
+          return;
+        }
       }
 
       if (e.key === "Escape") {
@@ -1410,11 +2122,32 @@ export default function App() {
       switch (e.key) {
         case "ArrowRight":
           e.preventDefault();
-          goRelative(1);
+          if (viewMode === "grid") moveGridSelection(1);
+          else goRelative(1);
           break;
         case "ArrowLeft":
           e.preventDefault();
-          goRelative(-1);
+          if (viewMode === "grid") moveGridSelection(-1);
+          else goRelative(-1);
+          break;
+        case "ArrowDown":
+          if (viewMode === "grid") {
+            e.preventDefault();
+            moveGridSelection(Math.max(1, gridColsRef.current));
+          }
+          break;
+        case "ArrowUp":
+          if (viewMode === "grid") {
+            e.preventDefault();
+            moveGridSelection(-Math.max(1, gridColsRef.current));
+          }
+          break;
+        case "Enter":
+          if (viewMode === "grid" && activeItem) {
+            e.preventDefault();
+            setViewMode("single");
+            resetZoom();
+          }
           break;
         case "p":
         case "P":
@@ -1472,6 +2205,80 @@ export default function App() {
             else applyAnchorZoom(2.2);
           }
           break;
+        case "f":
+        case "F":
+          e.preventDefault();
+          setFocusAssistOn((prev) => {
+            const next = !prev;
+            if (viewMode === "grid") {
+              showToast(
+                next
+                  ? "已开启合焦辅助（进入大图或对比视图可见）"
+                  : "已关闭合焦辅助"
+              );
+            }
+            return next;
+          });
+          break;
+        case "j":
+        case "J":
+          e.preventDefault();
+          setShowExposureZebra((prev) => {
+            const next = !prev;
+            if (viewMode === "grid") {
+              showToast(
+                next
+                  ? "已开启高光/暗部曝光斑马纹（进入大图或对比视图可见）"
+                  : "已关闭曝光斑马纹"
+              );
+            }
+            return next;
+          });
+          break;
+        case "e":
+        case "E":
+          if (viewMode !== "grid") {
+            e.preventDefault();
+            setExposureBoost((prev) => {
+              const next: ExposureBoost = prev === 0 ? 1 : prev === 1 ? 2 : 0;
+              showToast(
+                next === 0
+                  ? "曝光预览已还原 (0 EV)"
+                  : `暗部临时提亮 +${next} EV（不改变原图）`
+              );
+              return next;
+            });
+          }
+          break;
+        case "l":
+        case "L":
+          e.preventDefault();
+          setShowLoupe((prev) => {
+            const next = !prev;
+            if (next && scale > 1.02) resetZoom();
+            if (viewMode !== "single") {
+              showToast(
+                next ? "已开启放大镜（进入大图精审悬停可用）" : "已关闭放大镜"
+              );
+            }
+            return next;
+          });
+          break;
+        case "k":
+        case "K":
+          e.preventDefault();
+          setShowCloseupStrip((prev) => {
+            const next = !prev;
+            if (viewMode !== "single") {
+              showToast(
+                next
+                  ? "已开启 1:1 焦点特写小窗（进入大图精审可见）"
+                  : "已关闭焦点特写小窗"
+              );
+            }
+            return next;
+          });
+          break;
         case " ":
           if (
             viewMode === "single" &&
@@ -1494,8 +2301,13 @@ export default function App() {
     tutorialStep,
     showShortcuts,
     showExtractModal,
+    pendingTrashItems,
+    trashing,
+    clientMode,
+    showIngestModal,
     extracting,
     goRelative,
+    moveGridSelection,
     activeItem,
     filteredItems,
     selectedIds,
@@ -1504,6 +2316,8 @@ export default function App() {
     handleUndo,
     handleRedo,
     updateItemsStatus,
+    updateItemsRating,
+    showToast,
     viewMode,
     showInspector,
     scale,
@@ -1725,6 +2539,7 @@ export default function App() {
 
   useEffect(() => {
     setVideoUnsupported(false);
+    setActiveFocusMeta(null);
     if (viewMode === "single" && activePreviewSrc) {
       setImgLoaded(
         Boolean(imgRef.current?.complete && imgRef.current?.naturalWidth > 0)
@@ -1737,47 +2552,59 @@ export default function App() {
       {/* Drag-and-Drop Overlay */}
       {isDragOver && (
         <div
-          className="fixed inset-0 z-50 bg-[#c6613f]/10 backdrop-blur-[2px] flex items-center justify-center pointer-events-none"
+          className="fixed inset-0 z-50 bg-[var(--cds-accent-subtle)] backdrop-blur-[2px] flex items-center justify-center pointer-events-none"
           style={{
-            boxShadow:
-              "inset 0 0 32px -2px rgba(217, 119, 87, 0.3), inset 0 0 0 3px #d97757",
+            boxShadow: "var(--cds-shadow-drop-glow)",
           }}
         >
           <div className="liquid-glass px-6 py-4 rounded-2xl flex items-center gap-3 text-sm font-medium text-[var(--cds-text-primary)]">
-            <FolderOpen className="w-5 h-5 text-[#c6613f]" />
+            <FolderOpen className="w-5 h-5 text-[var(--cds-text-accent)]" />
             <span>松开鼠标导入文件夹或素材</span>
           </div>
         </div>
       )}
 
-      {/* Unified macOS-style Top Toolbar */}
-      <header className="h-12 shrink-0 border-b border-[var(--cds-alpha-2)] bg-[var(--cds-surface-0)]/95 backdrop-blur-md px-3.5 flex items-center justify-between gap-2.5 z-30">
-        {/* Left: Sidebar toggle + Folder picker */}
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
+      {/* Unified Desktop Header Strip (CDS Toolbar) */}
+      <header
+        data-cds="Toolbar"
+        style={{ borderBottomWidth: "var(--cds-ring-hairline)" }}
+        className="h-[56px] shrink-0 border-b border-[var(--cds-border)] bg-surface-1 px-3.5 flex items-center justify-between gap-2 z-30"
+      >
+        {/* Leading Group: Sidebar toggle + Import sources */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <CdsButton
+            variant="ghost"
+            size="icon"
             aria-label="切换左侧边栏"
             onClick={() => setShowSidebar((s) => !s)}
-            className={`cds-press w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer ${
+            className={
               showSidebar
                 ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
-                : "text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)]"
-            }`}
-          >
-            <PanelLeft className="w-4 h-4" />
-          </button>
+                : ""
+            }
+            icon={<PanelLeft className="w-4 h-4" />}
+          />
 
-          <button
-            type="button"
+          <CdsButton
+            variant="secondary"
+            size="md"
             onClick={handleOpenFolder}
-            style={{ boxShadow: "var(--cds-panel-shadow)" }}
-            className="cds-press h-8 px-3 rounded-lg bg-[var(--cds-surface-2)] hover:bg-[var(--cds-alpha-1)] flex items-center gap-1.5 text-xs font-medium text-[var(--cds-text-primary)] cursor-pointer shrink-0"
+            icon={<FolderOpen className="w-4 h-4 text-[var(--cds-text-accent)]" />}
           >
-            <FolderOpen className="w-3.5 h-3.5 text-[#c6613f]" />
             打开文件夹
-          </button>
+          </CdsButton>
 
-          <div className="shrink-0 pl-0.5">
+          <CdsButton
+            variant="ghost"
+            size="md"
+            onClick={() => setShowIngestModal(true)}
+            title="从 SD / CFexpress 等存储卡一键拷入本地硬盘并直接审片"
+            icon={<HardDriveDownload className="w-4 h-4 text-[var(--cds-text-accent)]" />}
+          >
+            一键拷卡
+          </CdsButton>
+
+          <div className="shrink-0 pl-2 border-l border-[var(--cds-alpha-2)] hidden md:block">
             <ToggleSwitch
               checked={recursive}
               onChange={(next) => {
@@ -1786,32 +2613,32 @@ export default function App() {
                   loadDirectories(activePaths, next, activeProjectId);
                 }
               }}
-              label="含子目录"
+              label="子目录"
             />
           </div>
 
           {activeScopeInfo && (
             <div
-              className="hidden xl:flex items-center gap-1.5 px-2.5 h-7 rounded-full bg-[var(--cds-alpha-1)] border border-[var(--cds-alpha-2)] max-w-[190px]"
+              className="hidden 2xl:flex items-center gap-1.5 px-3 h-8 rounded-full bg-[var(--cds-alpha-1)] max-w-[180px]"
               title={`${activeScopeInfo.title} · ${activeScopeInfo.subtitle}`}
             >
               {activeScopeInfo.isProject && (
-                <FolderKanban className="w-3 h-3 text-[#c6613f] shrink-0" />
+                <FolderKanban className="w-3.5 h-3.5 text-[var(--cds-text-accent)] shrink-0" />
               )}
-              <span className="text-[11px] font-medium text-[var(--cds-text-primary)] truncate">
+              <span className="text-[12.5px] font-medium text-[var(--cds-text-primary)] truncate">
                 {activeScopeInfo.title}
               </span>
             </div>
           )}
         </div>
 
-        {/* Center: View Mode SegmentedControl + Sort + Search */}
-        <div className="flex items-center gap-2 min-w-0 flex-1 justify-center">
+        {/* Center Group: View Switcher + Sort + Search */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-center">
           <SegmentedControl<ViewMode>
             ariaLabel="视图模式切换"
             value={viewMode}
             onChange={setViewMode}
-            className="w-[228px] shrink-0"
+            className="w-[206px] 2xl:w-[240px] shrink-0"
             tabs={[
               { id: "grid", label: "网格相册" },
               { id: "single", label: "大图精审" },
@@ -1819,43 +2646,48 @@ export default function App() {
             ]}
           />
 
-          <div className="flex items-center h-8 rounded-full bg-[var(--cds-surface-2)] border border-[var(--cds-alpha-2)] px-1.5 gap-1 shrink-0">
+          <div
+            className="flex items-center h-9 rounded-full bg-[var(--cds-fill-secondary)] px-1.5 gap-0.5 shrink-0"
+            style={{ boxShadow: "inset 0 0 0 var(--cds-ring-hairline) var(--cds-alpha-2)" }}
+          >
             <select
               aria-label="排序依据"
               value={sortKey}
               onChange={(e) => setSortKey(e.target.value as SortKey)}
-              className="bg-transparent text-xs text-[var(--cds-text-secondary)] outline-none cursor-pointer pl-1"
+              className="bg-transparent text-[13px] text-[var(--cds-text-secondary)] outline-none cursor-pointer pl-1.5 pr-0.5 h-8 rounded-full"
             >
               <option value="name">名称</option>
               <option value="modified">时间</option>
+              <option value="rating">星级</option>
               <option value="size">大小</option>
             </select>
             <button
               type="button"
               aria-label="切换升序降序"
               onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-              className="cds-press w-6 h-6 rounded-full hover:bg-[var(--cds-alpha-1)] flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
               title={sortDir === "asc" ? "当前升序" : "当前降序"}
             >
-              <ArrowDownUp className="w-3 h-3" />
+              <ArrowDownUp className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <div className="relative flex-1 min-w-[120px] max-w-[196px]">
-            <Search className="w-3.5 h-3.5 text-[var(--cds-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <div className="relative flex-1 min-w-[96px] max-w-[200px]">
+            <Search className="w-4 h-4 text-[var(--cds-text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜文件名 / 标签 / 描述…"
-              className="w-full h-8 pl-8 pr-7 rounded-full bg-[var(--cds-surface-2)] border border-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] outline-none focus:border-[#c6613f]"
+              placeholder="搜文件名 / 标签…"
+              className="w-full h-9 pl-9 pr-8 rounded-full bg-[var(--cds-fill-secondary)] text-[13.5px] text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] transition-colors hover:bg-[var(--cds-fill-secondary-hover)]"
+              style={{ boxShadow: "inset 0 0 0 var(--cds-ring-hairline) var(--cds-alpha-2)" }}
             />
             {searchQuery && (
               <button
                 type="button"
                 aria-label="清空搜索"
                 onClick={() => setSearchQuery("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                className="w-6 h-6 rounded-full absolute right-1 top-1/2 -translate-y-1/2 flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -1863,84 +2695,102 @@ export default function App() {
           </div>
         </div>
 
-        {/* Right: Undo/Redo + Shortcuts + Theme + Inspector + Primary CTA */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
+        {/* Trailing Group: History + Utilities + AI + Inspector + Single Primary CTA */}
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="hidden lg:flex items-center gap-0.5 pr-1 border-r border-[var(--cds-alpha-2)]">
+            <CdsButton
+              variant="ghost"
+              size="iconSm"
               aria-label="撤销"
               disabled={undoStack.length === 0}
               onClick={handleUndo}
               title={`撤销 (${MOD_KEY}+Z)`}
-              className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
+              icon={<Undo2 className="w-3.5 h-3.5" />}
+            />
+            <CdsButton
+              variant="ghost"
+              size="iconSm"
               aria-label="重做"
               disabled={redoStack.length === 0}
               onClick={handleRedo}
               title={`重做 (${MOD_KEY}+Shift+Z)`}
-              className="cds-press w-7 h-7 rounded-lg flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] disabled:opacity-30 cursor-pointer"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
+              icon={<Redo2 className="w-3.5 h-3.5" />}
+            />
           </div>
 
-          <button
-            type="button"
+          <CdsButton
+            variant="ghost"
+            size="icon"
             aria-label="快捷键速查"
             onClick={() => setShowShortcuts(true)}
             title="快捷键速查 (?)"
-            className="cds-press w-8 h-8 rounded-xl flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
-          >
-            <HelpCircle className="w-4 h-4" />
-          </button>
+            icon={<HelpCircle className="w-4 h-4" />}
+          />
 
-          <button
-            type="button"
+          <CdsButton
+            variant="ghost"
+            size="icon"
             aria-label="软件设置"
             onClick={() => setShowSettings(true)}
             title="软件设置与新手教程"
-            className={`cds-press w-8 h-8 rounded-xl flex items-center justify-center cursor-pointer ${
-              showSettings
-                ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
-                : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)]"
-            }`}
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+            className={showSettings ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]" : ""}
+            icon={<Settings className="w-4 h-4" />}
+          />
 
-          <button
-            type="button"
+          <CdsButton
+            variant="ghost"
+            size="icon"
             aria-label="切换浅色/深色外观"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-            className="cds-press w-8 h-8 rounded-xl flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
-            title={theme === "dark" ? "切换暖纸白浅色" : "切换暗黑模式"}
-          >
-            {theme === "dark" ? (
-              <Sun className="w-4 h-4" />
-            ) : (
-              <Moon className="w-4 h-4" />
-            )}
-          </button>
+            title={theme === "dark" ? "切换浅色外观" : "切换暗黑模式"}
+            icon={theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          />
 
-          <button
-            type="button"
+          <CdsButton
+            variant="ghost"
+            size="icon"
+            aria-label="客户选片模式"
+            disabled={filteredItems.length === 0}
+            onClick={() => setClientMode(true)}
+            title="客户沉浸式选片演示模式 (Tab)"
+            icon={<Presentation className="w-4 h-4" />}
+          />
+
+          <CdsButton
+            variant="onContent"
+            size="md"
+            aria-label="AI 视觉审片助手"
+            onClick={() => {
+              const cfg = libraryRef.current.ai_config ?? DEFAULT_AI_CONFIG;
+              setAiModalInitialTab(isAiConfigReady(cfg) ? "review" : "config");
+              setShowAiModal(true);
+            }}
+            title="AI 视觉大模型智能审片 / 自动打标 / 连拍优选"
+            className={`!px-2.5 text-[var(--cds-text-primary)] ${showAiModal ? "ring-1 ring-[var(--cds-fill-accent)]" : ""}`}
+            icon={<Bot className="w-3.5 h-3.5 text-[var(--cds-text-primary)]" />}
+            indicator={
+              aiRunning ? (
+                <span className="cds-status-dot" data-kind="running" />
+              ) : isAiConfigReady(library.ai_config ?? DEFAULT_AI_CONFIG) ? (
+                <span className="cds-status-dot" data-kind="ready" />
+              ) : undefined
+            }
+          >
+            <span className="hidden xl:inline">AI 审片</span>
+          </CdsButton>
+
+          <CdsButton
+            variant="ghost"
+            size="icon"
             aria-label="切换右侧属性检查器"
             onClick={() => setShowInspector((s) => !s)}
-            className={`cds-press w-8 h-8 rounded-xl flex items-center justify-center cursor-pointer ${
-              showInspector
-                ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]"
-                : "text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)]"
-            }`}
-          >
-            <PanelRight className="w-4 h-4" />
-          </button>
+            className={showInspector ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)]" : ""}
+            icon={<PanelRight className="w-4 h-4" />}
+          />
 
-          <button
-            type="button"
+          <CdsButton
+            variant={stats.keep > 0 ? "accent" : "secondary"}
+            size="md"
             data-tour="extract-btn"
             disabled={stats.keep === 0 && filteredItems.length === 0}
             onClick={() => {
@@ -1953,11 +2803,11 @@ export default function App() {
               }
               setShowExtractModal(true);
             }}
-            className="cds-press h-8 px-3.5 rounded-xl bg-[#c6613f] hover:bg-[#d97757] disabled:bg-[var(--cds-alpha-1)] disabled:text-[var(--cds-text-muted)] text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer ml-0.5"
+            className="ml-0.5 tabular-nums"
+            icon={<FolderOutput className="w-3.5 h-3.5" />}
           >
-            <FolderOutput className="w-3.5 h-3.5" />
             提取文件 ({stats.keep})
-          </button>
+          </CdsButton>
         </div>
       </header>
 
@@ -1989,6 +2839,24 @@ export default function App() {
             setStatusFilter={setStatusFilter}
             tagFilter={tagFilter}
             setTagFilter={setTagFilter}
+            ratingFilter={ratingFilter}
+            setRatingFilter={setRatingFilter}
+            colorFilter={colorFilter}
+            setColorFilter={setColorFilter}
+            cameraFilter={cameraFilter}
+            setCameraFilter={setCameraFilter}
+            lensFilter={lensFilter}
+            setLensFilter={setLensFilter}
+            dateFilter={dateFilter}
+            setDateFilter={setDateFilter}
+            cameraOptions={cameraOptions}
+            lensOptions={lensOptions}
+            dateOptions={dateOptions}
+            onResetFilters={resetAllFilters}
+            onTrashRejected={() => {
+              const rej = items.filter((i) => i.status === "reject");
+              if (rej.length > 0) setPendingTrashItems(rej);
+            }}
             stats={stats}
             allTags={allTags}
             cacheStats={cacheStats}
@@ -2012,18 +2880,19 @@ export default function App() {
 
         {/* Center Stage */}
         <div
+          data-cds="Page"
           data-tour="stage"
-          className="flex-1 h-full flex flex-col min-w-0 relative"
+          className="bg-surface-0 flex-1 h-full flex flex-col min-w-0 relative"
         >
           {loading ? (
-            <div className="flex-1 flex items-center justify-center p-6 bg-[var(--cds-surface-1)]">
-              <div className="liquid-glass w-80 rounded-2xl p-6 flex flex-col items-center gap-3.5">
-                <div className="w-10 h-10 rounded-full border-2 border-[var(--cds-alpha-2)] border-t-[#c6613f] animate-spin" />
-                <div className="text-xs font-medium text-[var(--cds-text-primary)]">
+            <div className="flex-1 flex items-center justify-center p-6 bg-surface-0">
+              <div className="cds-dialog-surface bg-surface-2 w-80 rounded-2xl p-6 flex flex-col items-center gap-3.5">
+                <div className="w-10 h-10 rounded-full border-2 border-[var(--cds-alpha-2)] border-t-[var(--cds-fill-accent)] animate-spin" />
+                <div className="text-[13px] font-medium text-[var(--cds-text-primary)]">
                   正在扫描文件夹并加载预览…
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-[var(--cds-alpha-1)] overflow-hidden">
-                  <div className="w-1/3 h-full rounded-full bg-[#c6613f] cds-progress-bar" />
+                  <div className="w-1/3 h-full rounded-full bg-[var(--cds-fill-accent)] cds-progress-bar" />
                 </div>
               </div>
             </div>
@@ -2032,83 +2901,97 @@ export default function App() {
               {errorMsg}
             </div>
           ) : items.length === 0 ? (
-            /* Welcome Card */
-            <div className="flex-1 flex items-center justify-center p-6">
-              <div className="w-full max-w-md rounded-2xl border border-[var(--cds-alpha-2)] bg-[var(--cds-surface-2)] p-7 shadow-lg text-center space-y-5">
-                <div className="w-12 h-12 mx-auto rounded-2xl bg-[#c6613f]/15 border border-[#c6613f]/30 flex items-center justify-center">
-                  <Sparkles className="w-6 h-6 text-[#c6613f]" />
-                </div>
-                <div className="space-y-1.5">
-                  <h1 className="text-lg font-semibold text-[var(--cds-text-primary)]">
-                    Image Select 极速审片台
-                  </h1>
-                  <p className="text-xs text-[var(--cds-text-secondary)] leading-relaxed">
-                    支持照片（JPG + RAW 自动成对）与视频混审、标签/EXIF/直方图检索、并排对比，以及一键提取保留文件。
-                  </p>
+            /* Welcome Card (CDS Editorial Card — Claude Voice Serif + Elevated Surface-2) */
+            <div className="flex-1 flex items-center justify-center p-6 bg-surface-0 overflow-y-auto cds-scroll-fade-y">
+              <div
+                data-cds="Surface"
+                className="w-full max-w-[540px] rounded-3xl bg-surface-2 p-8 text-center space-y-6"
+                style={{ boxShadow: "var(--cds-shadow-popover)" }}
+              >
+                <div className="w-13 h-13 mx-auto rounded-2xl bg-[var(--cds-alpha-1)] flex items-center justify-center">
+                  <Sparkles className="w-6.5 h-6.5 text-[var(--cds-text-brand)]" />
                 </div>
                 <div className="space-y-2">
-                  <button
-                    type="button"
+                  <h1 className="font-voice text-[28px] font-semibold text-[var(--cds-text-primary)] leading-tight">
+                    Image Select 极速审片台
+                  </h1>
+                  <p className="text-[14.5px] text-[var(--cds-text-secondary)] leading-relaxed max-w-[430px] mx-auto">
+                    支持 JPG + RAW 自动成对与视频混审、合焦与曝光检测、并排对比及 AI 智能初筛。
+                  </p>
+                </div>
+                <div className="space-y-2.5">
+                  <CdsButton
+                    variant="primary"
+                    size="lg"
                     onClick={handleOpenFolder}
-                    className="cds-press w-full h-10 rounded-xl bg-[#c6613f] hover:bg-[#d97757] text-sm font-medium text-white flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full"
+                    icon={<FolderOpen className="w-4.5 h-4.5" />}
                   >
-                    <FolderOpen className="w-4 h-4" />
                     选择或拖入文件夹
-                  </button>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
+                  </CdsButton>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <CdsButton
+                      variant="secondary"
+                      size="md"
+                      onClick={() => setShowIngestModal(true)}
+                      icon={<HardDriveDownload className="w-4 h-4 text-[var(--cds-text-accent)]" />}
+                    >
+                      一键拷卡
+                    </CdsButton>
+                    <CdsButton
+                      variant="secondary"
+                      size="md"
                       onClick={handleStartTutorial}
-                      className="cds-press flex-1 h-8 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-center gap-1.5 cursor-pointer"
+                      icon={<BookOpen className="w-4 h-4 text-[var(--cds-text-accent)]" />}
                     >
-                      <BookOpen className="w-3.5 h-3.5 text-[#c6613f]" />
-                      手把手新手教程
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sampleLoading}
+                      新手教程
+                    </CdsButton>
+                    <CdsButton
+                      variant="secondary"
+                      size="md"
+                      isLoading={sampleLoading}
                       onClick={() => handleLoadSamples(false)}
-                      className="cds-press flex-1 h-8 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      icon={<Sparkles className="w-4 h-4 text-[var(--cds-text-accent)]" />}
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-[#c6613f]" />
-                      {sampleLoading ? "载入中…" : "载入自带例图库"}
-                    </button>
+                      {sampleLoading ? "载入中" : "自带例图"}
+                    </CdsButton>
                   </div>
                 </div>
 
                 {library.projects.length > 0 && (
-                  <div className="pt-2 border-t border-[var(--cds-alpha-2)] text-left space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--cds-text-muted)]">
-                      <FolderKanban className="w-3 h-3 text-[#c6613f]" />
+                  <div className="pt-4 border-t border-[var(--cds-alpha-2)] text-left space-y-2.5">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--cds-text-muted)]">
+                      <FolderKanban className="w-4 h-4 text-[var(--cds-text-accent)]" />
                       <span>我的项目</span>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex flex-wrap gap-2">
                       {library.projects.slice(0, 6).map((proj) => (
-                        <button
+                        <CdsButton
                           key={proj.id}
-                          type="button"
+                          variant="secondary"
+                          size="sm"
                           onClick={() => handleOpenProject(proj.id)}
                           title={proj.note || proj.name}
-                          className="cds-press px-2.5 h-7 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-primary)] flex items-center gap-1.5 cursor-pointer max-w-full"
+                          className="max-w-full"
+                          icon={<FolderKanban className="w-3.5 h-3.5 text-[var(--cds-status-warn)] shrink-0" />}
                         >
-                          <FolderKanban className="w-3 h-3 text-amber-500 shrink-0" />
                           <span className="truncate">{proj.name}</span>
-                          <span className="text-[10px] text-[var(--cds-text-muted)] shrink-0">
+                          <span className="font-mono text-[12px] text-[var(--cds-text-muted)] ml-1 tabular-nums">
                             ({proj.folders.length})
                           </span>
-                        </button>
+                        </CdsButton>
                       ))}
                     </div>
                   </div>
                 )}
 
                 {library.history.length > 0 && (
-                  <div className="pt-2 border-t border-[var(--cds-alpha-2)] text-left space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--cds-text-muted)]">
-                      <Clock className="w-3 h-3" />
+                  <div className="pt-4 border-t border-[var(--cds-alpha-2)] text-left space-y-2">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--cds-text-muted)]">
+                      <Clock className="w-4 h-4" />
                       <span>最近审片记录</span>
                     </div>
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       {library.history.slice(0, 5).map((entry) => {
                         const base = folderBaseName(entry.path);
                         return (
@@ -2117,13 +3000,13 @@ export default function App() {
                             type="button"
                             onClick={() => loadDirectory(entry.path, recursive)}
                             title={entry.path}
-                            className="cds-press w-full px-2.5 h-7.5 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-left text-xs text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-between gap-2 cursor-pointer"
+                            className="cds-press w-full px-3 h-10 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-left text-[13.5px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-between gap-2 cursor-pointer"
                           >
-                            <span className="truncate">
+                            <span className="truncate font-medium">
                               {entry.note.trim() ? `${entry.note} (${base})` : base}
                             </span>
                             {entry.total > 0 && (
-                              <span className="text-[10px] tabular-nums text-[var(--cds-text-muted)] shrink-0">
+                              <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)] shrink-0">
                                 {entry.reviewed}/{entry.total} · ✓{entry.kept}
                               </span>
                             )}
@@ -2134,37 +3017,32 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="pt-2 border-t border-[var(--cds-alpha-2)] flex flex-wrap justify-center gap-1.5 text-[11px] text-[var(--cds-text-muted)]">
-                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                <div className="pt-4 border-t border-[var(--cds-alpha-2)] flex flex-wrap justify-center gap-2 text-[12px] text-[var(--cds-text-muted)]">
+                  <span className="px-2.5 py-1 rounded-md bg-[var(--cds-alpha-1)]">
                     P / 1 保留
                   </span>
-                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                  <span className="px-2.5 py-1 rounded-md bg-[var(--cds-alpha-1)]">
                     X / 2 去除
                   </span>
-                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
-                    T 打标签
+                  <span className="px-2.5 py-1 rounded-md bg-[var(--cds-alpha-1)]">
+                    Shift+1~5 星级
                   </span>
-                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
+                  <span className="px-2.5 py-1 rounded-md bg-[var(--cds-alpha-1)]">
                     C 并排对比
                   </span>
-                  <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)]">
-                    Esc 取消多选
+                  <span className="px-2.5 py-1 rounded-md bg-[var(--cds-alpha-1)]">
+                    Tab 客户选片
                   </span>
                 </div>
               </div>
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-sm text-[var(--cds-text-muted)]">
+            <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-[15px] text-[var(--cds-text-muted)]">
               <span>当前筛选或搜索条件下没有匹配的素材</span>
               <button
                 type="button"
-                onClick={() => {
-                  setTypeFilter("all");
-                  setStatusFilter("all");
-                  setTagFilter(null);
-                  setSearchQuery("");
-                }}
-                className="text-xs text-[#c6613f] hover:underline cursor-pointer"
+                onClick={resetAllFilters}
+                className="text-[13.5px] text-[var(--cds-text-accent)] hover:underline cursor-pointer"
               >
                 重置全部筛选条件
               </button>
@@ -2173,7 +3051,22 @@ export default function App() {
             <div className="relative flex-1 min-h-0 flex flex-col">
               <GridView
                 items={filteredItems}
+                displayEntries={displayGridEntries}
                 totalCount={items.length}
+                burstGroupCount={visibleBurstGroupCount}
+                burstStackingOn={burstStackingOn}
+                onToggleBurstStacking={() => setBurstStackingOn((v) => !v)}
+                onToggleBurstExpand={(burstId) =>
+                  setExpandedBursts((prev) => ({
+                    ...prev,
+                    [burstId]: !prev[burstId],
+                  }))
+                }
+                onCompareBurst={handleCompareBurst}
+                onAnalyzeBurstSharpness={handleAnalyzeBurstSharpness}
+                analyzingSharpness={analyzingSharpness}
+                hasSharpnessScores={Object.keys(sharpnessMap).length > 0}
+                gridColsRef={gridColsRef}
                 selectedId={activeItem?.id ?? null}
                 selectedIds={selectedIds}
                 cardMinWidth={cardMinWidth}
@@ -2203,8 +3096,8 @@ export default function App() {
               />
 
               {isBatchSelected && (
-                <div className="liquid-glass-clear absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 h-10 rounded-full">
-                  <span className="text-xs font-medium text-[var(--cds-text-primary)] pr-1.5 border-r border-[var(--cds-alpha-2)] tabular-nums">
+                <div className="liquid-glass-clear absolute bottom-4 left-1/2 -translate-x-1/2 z-20 w-max max-w-[calc(100%-24px)] overflow-x-auto whitespace-nowrap flex items-center gap-2 px-3.5 h-11 rounded-full">
+                  <span className="text-[13px] font-medium text-[var(--cds-text-primary)] pr-2 border-r border-[var(--cds-alpha-2)] tabular-nums shrink-0">
                     已选 {selectedIds.length} 项
                   </span>
                   <button
@@ -2212,32 +3105,32 @@ export default function App() {
                     onClick={() =>
                       updateItemsStatus(actionTargetIds, "keep", false)
                     }
-                    className="cds-press h-7 px-3 rounded-full text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 cursor-pointer"
+                    className="cds-press h-8 px-3.5 rounded-full text-[13px] font-medium bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <Check className="w-3.5 h-3.5" /> 保留 (P)
+                    <Check className="w-4 h-4" /> 保留 (P)
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       updateItemsStatus(actionTargetIds, "pending", false)
                     }
-                    className="cds-press h-7 px-2.5 rounded-full text-xs bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1 cursor-pointer"
+                    className="cds-press h-8 px-3 rounded-full text-[13px] bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <RotateCcw className="w-3 h-3" /> 重置
+                    <RotateCcw className="w-3.5 h-3.5" /> 重置
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       updateItemsStatus(actionTargetIds, "reject", false)
                     }
-                    className="cds-press h-7 px-3 rounded-full text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 cursor-pointer"
+                    className="cds-press h-8 px-3.5 rounded-full text-[13px] font-medium bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
-                    <X className="w-3.5 h-3.5" /> 去除 (X)
+                    <X className="w-4 h-4" /> 去除 (X)
                   </button>
                   <button
                     type="button"
                     onClick={() => setViewMode("compare")}
-                    className="cds-press h-7 px-2.5 rounded-full text-xs bg-[#c6613f]/15 hover:bg-[#c6613f]/25 text-[#c6613f] font-medium cursor-pointer"
+                    className="cds-btn-squish h-8 px-3 rounded-full text-[13px] bg-[var(--cds-accent-subtle)] hover:bg-[var(--cds-fill-accent)] hover:text-white text-[var(--cds-text-accent)] font-medium cursor-pointer shrink-0 transition-colors"
                   >
                     对比 (C)
                   </button>
@@ -2246,7 +3139,7 @@ export default function App() {
                     onClick={() =>
                       setSelectedIds(activeItem ? [activeItem.id] : [])
                     }
-                    className="cds-press h-7 px-2 rounded-full text-xs text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                    className="cds-press h-8 px-2.5 rounded-full text-[13px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer shrink-0"
                   >
                     取消 (Esc)
                   </button>
@@ -2257,6 +3150,24 @@ export default function App() {
             <CompareView
               items={compareItems}
               resolvePreviewSrc={resolvePreviewSrc}
+              focusAssistOn={focusAssistOn}
+              onToggleFocusAssist={() => setFocusAssistOn((v) => !v)}
+              showFocusPeaking={showFocusPeaking}
+              onTogglePeaking={() => setShowFocusPeaking((v) => !v)}
+              showAfBoxes={showAfBoxes}
+              onToggleAfBoxes={() => setShowAfBoxes((v) => !v)}
+              peakingColor={peakingColor}
+              onChangeColor={setPeakingColor}
+              peakingSensitivity={peakingSensitivity}
+              onCycleSensitivity={cyclePeakingSensitivity}
+              showExposureZebra={showExposureZebra}
+              onToggleExposureZebra={() => setShowExposureZebra((v) => !v)}
+              exposureBoost={exposureBoost}
+              onCycleExposureBoost={cycleExposureBoost}
+              sharpnessMap={sharpnessMap}
+              aiBurstPick={aiBurstPick}
+              aiBurstLoading={aiBurstLoading}
+              onAiPickBurst={handleRunAiBurstPick}
               onSetStatus={(id, status) =>
                 updateItemsStatus([id], status, false)
               }
@@ -2279,66 +3190,117 @@ export default function App() {
               >
                 {activeItem && (
                   <>
-                    {/* Top-left Metadata Pill */}
-                    <div className="liquid-glass-clear absolute top-3.5 left-4 z-10 flex items-center gap-2 px-3 h-8 rounded-full text-xs">
-                      <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-medium ${
-                          activeItem.status === "keep"
-                            ? "bg-emerald-500/20 text-emerald-500 border border-emerald-500/35"
+                    {/* Responsive Single View Top Bar (never collides across narrow windows) */}
+                    <div className="absolute top-3 inset-x-4 z-10 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
+                      {/* Metadata Pill */}
+                      <div className="liquid-glass-clear pointer-events-auto flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] max-w-full">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium ${
+                            activeItem.status === "keep"
+                              ? "bg-emerald-500/20 text-emerald-500 border border-emerald-500/35"
+                              : activeItem.status === "reject"
+                              ? "bg-rose-500/20 text-rose-500 border border-rose-500/35"
+                              : "bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)]"
+                          }`}
+                        >
+                          {activeItem.status === "keep" ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : activeItem.status === "reject" ? (
+                            <X className="w-3.5 h-3.5" />
+                          ) : null}
+                          {activeItem.status === "keep"
+                            ? "保留"
                             : activeItem.status === "reject"
-                            ? "bg-rose-500/20 text-rose-500 border border-rose-500/35"
-                            : "bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)]"
-                        }`}
-                      >
-                        {activeItem.status === "keep" ? (
-                          <Check className="w-3 h-3" />
-                        ) : activeItem.status === "reject" ? (
-                          <X className="w-3 h-3" />
-                        ) : null}
-                        {activeItem.status === "keep"
-                          ? "保留"
-                          : activeItem.status === "reject"
-                          ? "去除"
-                          : "未审"}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)] font-mono text-[11px]">
-                        {getFormatLabel(activeItem)}
-                      </span>
-                      <span className="text-[var(--cds-text-primary)] font-medium truncate max-w-[200px]">
-                        {activeItem.base_name}
-                      </span>
-                      <span className="text-[var(--cds-text-muted)] tabular-nums">
-                        {formatBytes(activeItem.file_size)}
-                      </span>
-                      <span className="text-[var(--cds-text-muted)] tabular-nums border-l border-[var(--cds-alpha-2)] pl-2">
-                        {activeIndex + 1} / {filteredItems.length}
-                      </span>
-                    </div>
-
-                    {/* Top-right Zoom Button */}
-                    {activeItem.media_type === "image" && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          isZoomed ? resetZoom() : applyAnchorZoom(2.2)
-                        }
-                        className="liquid-glass-clear cds-press absolute top-3.5 right-4 z-10 flex items-center gap-1.5 px-3 h-8 rounded-full text-xs text-[var(--cds-text-primary)] cursor-pointer"
-                      >
-                        {isZoomed ? (
-                          <>
-                            <ZoomOut className="w-3.5 h-3.5" />
-                            <span className="tabular-nums">
-                              {Math.round(scale * 100)}% (Z)
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <ZoomIn className="w-3.5 h-3.5" />
-                            <span>放大 (Z)</span>
-                          </>
+                            ? "去除"
+                            : "未审"}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)] font-mono text-[12px]">
+                          {getFormatLabel(activeItem)}
+                        </span>
+                        <span className="text-[var(--cds-text-primary)] font-medium truncate max-w-[200px]">
+                          {activeItem.base_name}
+                        </span>
+                        {getColorLabelMeta(activeItem.color_label) && (
+                          <span
+                            title={`色标: ${getColorLabelMeta(activeItem.color_label)!.name}`}
+                            className={`w-3 h-3 rounded-full ${getColorLabelMeta(activeItem.color_label)!.bgClass} ring-1 ring-white/40`}
+                          />
                         )}
-                      </button>
-                    )}
+                        {activeItem.rating > 0 && (
+                          <span className="text-amber-500 font-medium tabular-nums">
+                            ★{activeItem.rating}
+                          </span>
+                        )}
+                        <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums">
+                          {formatBytes(activeItem.file_size)}
+                        </span>
+                        <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums border-l border-[var(--cds-alpha-2)] pl-2">
+                          {activeIndex + 1} / {filteredItems.length}
+                        </span>
+                      </div>
+
+                      {/* Focus Assist + Loupe + CloseUp + Zebra + Exposure Boost + Zoom Controls */}
+                      {activeItem.media_type === "image" && (
+                        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 ml-auto max-w-full">
+                          <FocusToolbarControls
+                            focusAssistOn={focusAssistOn}
+                            onToggleFocusAssist={() => setFocusAssistOn((v) => !v)}
+                            showFocusPeaking={showFocusPeaking}
+                            onTogglePeaking={() => setShowFocusPeaking((v) => !v)}
+                            showAfBoxes={showAfBoxes}
+                            onToggleAfBoxes={() => setShowAfBoxes((v) => !v)}
+                            peakingColor={peakingColor}
+                            onChangeColor={setPeakingColor}
+                            peakingSensitivity={peakingSensitivity}
+                            onCycleSensitivity={cyclePeakingSensitivity}
+                            showExposureZebra={showExposureZebra}
+                            onToggleExposureZebra={() =>
+                              setShowExposureZebra((v) => !v)
+                            }
+                            exposureBoost={exposureBoost}
+                            onCycleExposureBoost={cycleExposureBoost}
+                            showLoupe={showLoupe}
+                            onToggleLoupe={() => {
+                              setShowLoupe((v) => {
+                                const next = !v;
+                                if (next && scale > 1.02) resetZoom();
+                                return next;
+                              });
+                            }}
+                            showCloseupStrip={showCloseupStrip}
+                            onToggleCloseupStrip={() =>
+                              setShowCloseupStrip((v) => !v)
+                            }
+                            sourceBadge={
+                              activeFocusMeta && activeFocusMeta.boxes.length > 0
+                                ? activeFocusMeta.source || "AF"
+                                : null
+                            }
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isZoomed ? resetZoom() : applyAnchorZoom(2.2)
+                            }
+                            className="liquid-glass-clear cds-press flex items-center gap-1.5 px-3.5 h-9 rounded-full text-[13px] text-[var(--cds-text-primary)] cursor-pointer shrink-0"
+                          >
+                            {isZoomed ? (
+                              <>
+                                <ZoomOut className="w-4 h-4" />
+                                <span className="font-mono tabular-nums">
+                                  {Math.round(scale * 100)}% (Z)
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <ZoomIn className="w-4 h-4" />
+                                <span>放大 (Z)</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                     {/* Media Content */}
                     {activeItem.media_type === "video" ? (
@@ -2372,7 +3334,7 @@ export default function App() {
                                     }).catch(() => {});
                                   }
                                 }}
-                                className="cds-press h-7 px-3 rounded-lg bg-[#c6613f] hover:bg-[#d97757] text-white font-medium cursor-pointer shrink-0"
+                                className="cds-btn-squish h-7 px-3 rounded-lg bg-[var(--cds-fill-primary)] hover:bg-[var(--cds-fill-primary-hover)] text-[var(--cds-on-primary)] font-medium cursor-pointer shrink-0"
                               >
                                 用系统默认播放器打开
                               </button>
@@ -2444,49 +3406,88 @@ export default function App() {
                       >
                         {!imgLoaded && (
                           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none">
-                            <Loader2 className="w-6 h-6 text-[#c6613f] animate-spin" />
-                            <span className="text-xs text-[var(--cds-text-muted)]">
+                            <Loader2 className="w-6 h-6 text-[var(--cds-text-accent)] animate-spin" />
+                            <span className="text-[12.5px] text-[var(--cds-text-muted)]">
                               正在加载高清预览…
                             </span>
                           </div>
                         )}
-                        <img
-                          ref={imgRef}
+                        <FocusImageStage
                           src={activePreviewSrc}
                           alt={activeItem.base_name}
-                          draggable={false}
+                          jpgPath={activeItem.jpg_path}
+                          rawPath={activeItem.raw_path}
+                          scale={scale}
+                          pan={pan}
+                          dragging={isDragging}
+                          showFocusPeaking={focusAssistOn && showFocusPeaking}
+                          peakingColor={peakingColor}
+                          peakingSensitivity={peakingSensitivity}
+                          showAfBoxes={focusAssistOn && showAfBoxes}
+                          showExposureZebra={showExposureZebra}
+                          exposureBoost={exposureBoost}
+                          showLoupe={showLoupe && !isZoomed}
+                          imgRefExternal={imgRef}
+                          wrapperClassName="relative w-full h-full flex items-center justify-center"
+                          imgClassName="max-h-[calc(100%-72px)] max-w-[92%] object-contain rounded-sm"
                           onLoad={() => setImgLoaded(true)}
                           onError={() => setImgLoaded(true)}
-                          style={{
-                            transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
-                            transition: isDragging
-                              ? "none"
-                              : "transform 160ms var(--cds-ease-swift)",
-                          }}
-                          className="max-h-[calc(100%-72px)] max-w-[92%] object-contain rounded-sm"
+                          onFocusMetaResolved={setActiveFocusMeta}
                         />
                       </div>
                     ) : (
                       <div className="flex flex-col items-center gap-2 text-[var(--cds-text-muted)] text-sm">
-                        <Loader2 className="w-6 h-6 text-[#c6613f] animate-spin" />
+                        <Loader2 className="w-6 h-6 text-[var(--cds-text-accent)] animate-spin" />
                         <span>正在提取 RAW 内嵌预览图…</span>
                       </div>
                     )}
 
+                    {/* Floating 1:1 Subject/AF Close-Up Strip */}
+                    {showCloseupStrip &&
+                      activeItem.media_type === "image" &&
+                      closeupUrl && (
+                        <div
+                          className="liquid-glass absolute bottom-18 right-4 z-20 w-48 rounded-xl overflow-hidden pointer-events-none"
+                          style={{ boxShadow: "var(--cds-shadow-popover)" }}
+                        >
+                          <div className="px-3 py-1.5 bg-black/80 flex items-center justify-between text-[12px] text-white/95">
+                            <span className="font-medium">1:1 焦点特写</span>
+                            <span className="text-[11px] text-emerald-400 font-mono">
+                              1:1 PIXEL
+                            </span>
+                          </div>
+                          <div className="relative aspect-square w-full bg-black">
+                            <img
+                              src={closeupUrl}
+                              alt="焦点特写"
+                              style={
+                                EXPOSURE_BOOST_FILTER[exposureBoost]
+                                  ? { filter: EXPOSURE_BOOST_FILTER[exposureBoost] }
+                                  : undefined
+                              }
+                              className="w-full h-full object-cover"
+                            />
+                            <div className="absolute inset-0 flex items-center justify-center">
+                              <div className="w-4 h-4 rounded-full border border-emerald-400/80" />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                     {/* Bottom Floating Action Dock */}
-                    <div className="liquid-glass-clear absolute bottom-3.5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2.5 h-10 rounded-full">
+                    <div className="liquid-glass-clear absolute bottom-4 left-1/2 -translate-x-1/2 z-10 w-max max-w-[calc(100%-24px)] overflow-x-auto whitespace-nowrap flex items-center gap-2 px-3 h-11 rounded-full">
                       <button
                         type="button"
                         aria-label="上一张"
                         onClick={() => goRelative(-1)}
                         disabled={activeIndex <= 0}
-                        className="cds-press w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
+                        className="cds-press w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-4.5 h-4.5" />
                       </button>
 
                       {isBatchSelected && (
-                        <span className="text-[11px] font-medium text-[#d97757] px-1.5 tabular-nums">
+                        <span className="text-[12.5px] font-medium text-[var(--cds-text-accent)] px-1.5 tabular-nums">
                           已选 {selectedIds.length} 项
                         </span>
                       )}
@@ -2500,13 +3501,13 @@ export default function App() {
                             !isBatchSelected
                           )
                         }
-                        className={`cds-press h-7 px-3 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer ${
+                        className={`cds-press h-8 px-3.5 rounded-full text-[13px] font-medium flex items-center gap-1.5 cursor-pointer ${
                           !isBatchSelected && activeItem.status === "keep"
                             ? "bg-emerald-600 text-white"
                             : "bg-[var(--cds-alpha-1)] hover:bg-emerald-600/20 text-emerald-500"
                         }`}
                       >
-                        <Check className="w-3.5 h-3.5" /> 保留 (P)
+                        <Check className="w-4 h-4" /> 保留 (P)
                       </button>
 
                       <button
@@ -2514,9 +3515,9 @@ export default function App() {
                         onClick={() =>
                           updateItemsStatus(actionTargetIds, "pending", false)
                         }
-                        className="cds-press h-7 px-2.5 rounded-full text-xs bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1 cursor-pointer"
+                        className="cds-press h-8 px-3 rounded-full text-[13px] bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] flex items-center gap-1.5 cursor-pointer"
                       >
-                        <RotateCcw className="w-3 h-3" /> 重置
+                        <RotateCcw className="w-3.5 h-3.5" /> 重置
                       </button>
 
                       <button
@@ -2528,13 +3529,13 @@ export default function App() {
                             !isBatchSelected
                           )
                         }
-                        className={`cds-press h-7 px-3 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer ${
+                        className={`cds-press h-8 px-3.5 rounded-full text-[13px] font-medium flex items-center gap-1.5 cursor-pointer ${
                           !isBatchSelected && activeItem.status === "reject"
                             ? "bg-rose-600 text-white"
                             : "bg-[var(--cds-alpha-1)] hover:bg-rose-600/20 text-rose-500"
                         }`}
                       >
-                        <X className="w-3.5 h-3.5" /> 去除 (X)
+                        <X className="w-4 h-4" /> 去除 (X)
                       </button>
 
                       <button
@@ -2542,18 +3543,18 @@ export default function App() {
                         aria-label="下一张"
                         onClick={() => goRelative(1)}
                         disabled={activeIndex >= filteredItems.length - 1}
-                        className="cds-press w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
+                        className="cds-press w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-2)] disabled:opacity-30 cursor-pointer"
                       >
-                        <ChevronRight className="w-4 h-4" />
+                        <ChevronRight className="w-4.5 h-4.5" />
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setAutoAdvance((a) => !a)}
                         title="打标后自动跳下一张"
-                        className={`cds-press h-7 px-2.5 rounded-full text-[11px] border-l border-[var(--cds-alpha-2)] ml-0.5 cursor-pointer ${
+                        className={`cds-btn-squish h-8 px-3 rounded-full text-[12.5px] border-l border-[var(--cds-border)] ml-0.5 cursor-pointer ${
                           autoAdvance
-                            ? "text-[#c6613f] font-medium"
+                            ? "text-[var(--cds-text-accent)] font-medium"
                             : "text-[var(--cds-text-muted)]"
                         }`}
                       >
@@ -2592,6 +3593,11 @@ export default function App() {
             xmpSyncEnabled={xmpSyncEnabled}
             onToggleXmpSync={setXmpSyncEnabled}
             onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
+            onSetRating={updateItemsRating}
+            onSetColorLabel={updateItemsColorLabel}
+            onTrashItems={(list) => {
+              if (list.length > 0) setPendingTrashItems(list);
+            }}
             onAddTag={handleAddTag}
             onRemoveTag={handleRemoveTag}
             onChangeDescription={handleChangeDescription}
@@ -2600,12 +3606,29 @@ export default function App() {
             onClearSelection={() =>
               setSelectedIds(activeItem ? [activeItem.id] : [])
             }
+            aiResult={activeItem ? aiResultsMap[activeItem.id] ?? null : null}
+            aiRunning={aiRunning}
+            onTriggerAiReview={(list) => {
+              const cfg = libraryRef.current.ai_config ?? DEFAULT_AI_CONFIG;
+              if (!isAiConfigReady(cfg)) {
+                setAiModalInitialTab("config");
+                setShowAiModal(true);
+                showToast("请先配置 AI 模型接口或本地 Ollama");
+                return;
+              }
+              handleRunAiBatch(list, cfg.apply_mode);
+            }}
+            onApplyAiResult={(res) => handleApplyAiResults([res])}
+            onOpenAiModal={() => {
+              setAiModalInitialTab("review");
+              setShowAiModal(true);
+            }}
           />
         )}
       </div>
 
       {toastMsg && (
-        <div className="liquid-glass fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 h-9 rounded-full flex items-center text-xs font-medium text-[var(--cds-text-primary)] pointer-events-none">
+        <div className="liquid-glass fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 h-10 rounded-full flex items-center text-[13.5px] font-medium text-[var(--cds-text-primary)] pointer-events-none">
           {toastMsg}
         </div>
       )}
@@ -2615,6 +3638,11 @@ export default function App() {
           menu={contextMenu}
           onClose={() => setContextMenu(null)}
           onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
+          onSetRating={updateItemsRating}
+          onSetColorLabel={updateItemsColorLabel}
+          onTrashItems={(list) => {
+            if (list.length > 0) setPendingTrashItems(list);
+          }}
           onOpenSingle={(id) => {
             setSelectedId(id);
             setSelectedIds([id]);
@@ -2651,6 +3679,10 @@ export default function App() {
           onClearCache={handleClearCache}
           onStartTutorial={handleStartTutorial}
           onLoadSamples={() => handleLoadSamples(true)}
+          onOpenAiConfig={() => {
+            setAiModalInitialTab("config");
+            setShowAiModal(true);
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -2676,7 +3708,82 @@ export default function App() {
           onChooseDir={handleChooseExtractDir}
           onExtract={handleRunExtract}
           onCancelExtract={handleCancelExtract}
+          onOpenExtractDir={() => {
+            if (extractDir) {
+              invoke("open_with_default_app", { path: extractDir }).catch((e) =>
+                showToast(String(e))
+              );
+            }
+          }}
           onClose={() => setShowExtractModal(false)}
+        />
+      )}
+
+      {showIngestModal && (
+        <IngestModal
+          prefs={library.ingest_prefs ?? DEFAULT_INGEST_PREFS}
+          onUpdatePrefs={(nextPrefs) =>
+            persistLibrary(
+              { ...libraryRef.current, ingest_prefs: nextPrefs },
+              false
+            )
+          }
+          onOpenFolderAfterIngest={(dir) => {
+            setRecursive(true);
+            loadDirectories([dir], true, null);
+          }}
+          onShowToast={showToast}
+          onClose={() => setShowIngestModal(false)}
+        />
+      )}
+
+      {showAiModal && (
+        <AiAssistantModal
+          config={library.ai_config ?? DEFAULT_AI_CONFIG}
+          onUpdateConfig={(nextAiCfg: AiConfig) =>
+            persistLibrary(
+              { ...libraryRef.current, ai_config: nextAiCfg },
+              false
+            )
+          }
+          selectedItems={(selectedItemsList.length > 0
+            ? selectedItemsList
+            : activeItem
+            ? [activeItem]
+            : []
+          ).filter((i) => i.media_type === "image" || i.media_type === "video")}
+          filteredItems={filteredItems.filter(
+            (i) => i.media_type === "image" || i.media_type === "video"
+          )}
+          compareBurstImages={compareItems.filter(
+            (i) => i.media_type === "image"
+          )}
+          running={aiRunning}
+          progress={aiProgress}
+          aiResultsMap={aiResultsMap}
+          burstPickResult={aiBurstPick}
+          burstRunning={aiBurstLoading}
+          onRunBatch={handleRunAiBatch}
+          onCancelBatch={() => invoke("cancel_ai_review").catch(() => {})}
+          onApplyResults={handleApplyAiResults}
+          onRunBurstPick={handleRunAiBurstPick}
+          onFocusItem={(id) => {
+            setSelectedId(id);
+            setSelectedIds([id]);
+          }}
+          initialTab={aiModalInitialTab}
+          onClose={() => setShowAiModal(false)}
+        />
+      )}
+
+      {pendingTrashItems && pendingTrashItems.length > 0 && (
+        <TrashConfirmModal
+          items={pendingTrashItems}
+          trashing={trashing}
+          onConfirm={handleConfirmTrash}
+          onClose={() => {
+            if (!trashing) setPendingTrashItems(null);
+          }}
         />
       )}
 
@@ -2691,6 +3798,21 @@ export default function App() {
           onFinishKeep={handleFinishTutorialKeep}
           onFinishClear={handleFinishTutorialClear}
           onSkip={handleSkipTutorial}
+        />
+      )}
+
+      {clientMode && (
+        <ClientPresentationView
+          items={filteredItems}
+          activeIndex={Math.max(0, activeIndex)}
+          activeItem={activeItem}
+          previewSrc={activeItem ? resolvePreviewSrc(activeItem) : null}
+          onPrev={() => goRelative(-1)}
+          onNext={() => goRelative(1)}
+          onTogglePick={(id, nextStatus) =>
+            updateItemsStatus([id], nextStatus, false)
+          }
+          onExit={() => setClientMode(false)}
         />
       )}
     </div>
