@@ -3,7 +3,8 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { Film, Image as ImageIcon, Loader2, Play } from "lucide-react";
 import type { MediaItem } from "../types";
 
-// Global in-memory cache: sourcePath -> asset URL
+// Global in-memory LRU cache: sourcePath -> asset URL
+const MAX_THUMB_CACHE = 1200;
 const thumbUrlCache = new Map<string, string>();
 const inflightMap = new Map<string, Promise<string>>();
 
@@ -12,13 +13,29 @@ export function clearThumbUrlCache(): void {
   inflightMap.clear();
 }
 
+function setBoundedThumbCache(key: string, url: string): void {
+  if (thumbUrlCache.has(key)) {
+    thumbUrlCache.delete(key);
+  }
+  thumbUrlCache.set(key, url);
+  while (thumbUrlCache.size > MAX_THUMB_CACHE) {
+    const oldestKey = thumbUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    thumbUrlCache.delete(oldestKey);
+  }
+}
+
 function fetchThumbUrl(
   sourcePath: string,
   isRaw: boolean,
   isVideo: boolean
 ): Promise<string> {
   const cached = thumbUrlCache.get(sourcePath);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    thumbUrlCache.delete(sourcePath);
+    thumbUrlCache.set(sourcePath, cached);
+    return Promise.resolve(cached);
+  }
 
   const existing = inflightMap.get(sourcePath);
   if (existing) return existing;
@@ -30,7 +47,7 @@ function fetchThumbUrl(
   })
     .then((thumbPath) => {
       const url = convertFileSrc(thumbPath);
-      thumbUrlCache.set(sourcePath, url);
+      setBoundedThumbCache(sourcePath, url);
       inflightMap.delete(sourcePath);
       return url;
     })
@@ -133,16 +150,16 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
       ) : isVideo ? (
         <div className="flex flex-col items-center justify-center gap-1 text-[var(--cds-text-muted)]">
           {visible && !failed ? (
-            <Loader2 className="w-4 h-4 text-[#c6613f] animate-spin opacity-80" />
+            <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
           ) : (
-            <Film className="w-6 h-6 text-[#c6613f]" />
+            <Film className="w-6 h-6 text-[var(--cds-text-secondary)]" />
           )}
-          <span className="text-[10px] font-mono">VIDEO</span>
+          <span className="text-[12px] font-mono">VIDEO</span>
         </div>
       ) : visible && !failed ? (
-        <Loader2 className="w-4 h-4 text-[#c6613f] animate-spin opacity-80" />
+        <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
       ) : (
-        <ImageIcon className="w-5 h-5 text-[var(--cds-text-muted)] opacity-40" />
+        <ImageIcon className="w-5 h-5 text-[var(--cds-text-muted)]" />
       )}
     </div>
   );

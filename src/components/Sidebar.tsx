@@ -22,11 +22,13 @@ import {
 } from "lucide-react";
 import type {
   CacheStats,
+  ColorLabel,
   HistoryEntry,
   MediaTypeFilter,
   Project,
   StatusFilter,
 } from "../types";
+import { COLOR_LABELS } from "../utils/labels";
 
 interface SidebarProps {
   typeFilter: MediaTypeFilter;
@@ -35,6 +37,21 @@ interface SidebarProps {
   setStatusFilter: (v: StatusFilter) => void;
   tagFilter: string | null;
   setTagFilter: (t: string | null) => void;
+  ratingFilter: number;
+  setRatingFilter: (r: number) => void;
+  colorFilter: ColorLabel;
+  setColorFilter: (c: ColorLabel) => void;
+  cameraFilter: string;
+  setCameraFilter: (v: string) => void;
+  lensFilter: string;
+  setLensFilter: (v: string) => void;
+  dateFilter: string;
+  setDateFilter: (v: string) => void;
+  cameraOptions: string[];
+  lensOptions: string[];
+  dateOptions: string[];
+  onResetFilters: () => void;
+  onTrashRejected: () => void;
   stats: {
     total: number;
     images: number;
@@ -85,6 +102,21 @@ export function Sidebar({
   setStatusFilter,
   tagFilter,
   setTagFilter,
+  ratingFilter,
+  setRatingFilter,
+  colorFilter,
+  setColorFilter,
+  cameraFilter,
+  setCameraFilter,
+  lensFilter,
+  setLensFilter,
+  dateFilter,
+  setDateFilter,
+  cameraOptions,
+  lensOptions,
+  dateOptions,
+  onResetFilters,
+  onTrashRejected,
   stats,
   allTags,
   cacheStats,
@@ -168,18 +200,25 @@ export function Sidebar({
     <button
       type="button"
       onClick={onClick}
-      style={active ? { boxShadow: "var(--cds-panel-shadow)" } : undefined}
-      className={`cds-press w-full h-7.5 px-2.5 rounded-lg flex items-center justify-between text-xs cursor-pointer ${
+      style={
+        active
+          ? {
+              boxShadow:
+                "inset 0 0 0 var(--cds-ring-hairline) var(--cds-border), var(--cds-panel-shadow)",
+            }
+          : undefined
+      }
+      className={`cds-btn-squish w-full h-9 px-3 rounded-xl flex items-center justify-between text-[13.5px] cursor-pointer ${
         active
           ? "bg-[var(--cds-surface-2)] text-[var(--cds-text-primary)] font-medium"
-          : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)]"
+          : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] hover:text-[var(--cds-text-primary)]"
       }`}
     >
-      <span className="flex items-center gap-2 truncate">
+      <span className="flex items-center gap-2.5 truncate">
         {icon}
         <span className="truncate">{label}</span>
       </span>
-      <span className="text-[11px] tabular-nums text-[var(--cds-text-muted)]">
+      <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)]">
         {count}
       </span>
     </button>
@@ -187,25 +226,27 @@ export function Sidebar({
 
   return (
     <aside
+      data-cds="Aside"
       data-tour="sidebar"
-      className="w-[244px] shrink-0 h-full border-r border-[var(--cds-alpha-2)] bg-[var(--cds-surface-0)] py-3 px-2.5 flex flex-col gap-4 overflow-y-auto"
+      style={{ borderRightWidth: "var(--cds-ring-hairline)" }}
+      className="cds-scroll-fade-y bg-surface-1 w-[282px] shrink-0 h-full border-r border-[var(--cds-border)] py-4 px-3 flex flex-col gap-5 overflow-y-auto"
     >
       {/* Projects Section */}
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         <div className="px-1.5 flex items-center justify-between">
           <button
             type="button"
             onClick={() => setProjectsExpanded((v) => !v)}
-            className="flex items-center gap-1 text-[11px] font-medium text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] tracking-wide cursor-pointer"
+            className="flex items-center gap-1 min-h-[26px] text-[12px] font-semibold text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] tracking-wide cursor-pointer"
           >
             {projectsExpanded ? (
-              <ChevronDown className="w-3 h-3" />
+              <ChevronDown className="w-3.5 h-3.5" />
             ) : (
-              <ChevronRight className="w-3 h-3" />
+              <ChevronRight className="w-3.5 h-3.5" />
             )}
             <span>项目</span>
             {projects.length > 0 && (
-              <span className="text-[10px] opacity-75 tabular-nums">({projects.length})</span>
+              <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums">({projects.length})</span>
             )}
           </button>
           <button
@@ -215,22 +256,27 @@ export function Sidebar({
               setCreatingProject((v) => !v);
               setNewProjectName("");
             }}
-            className="cds-press h-5 px-1.5 rounded-md flex items-center gap-0.5 text-[11px] text-[#c6613f] hover:bg-[#c6613f]/10 cursor-pointer"
+            className="cds-btn-squish h-7 px-2.5 rounded-lg flex items-center gap-1 text-[12.5px] font-medium text-[var(--cds-text-accent)] hover:bg-[var(--cds-accent-subtle)] cursor-pointer"
             title="新建项目"
           >
-            <Plus className="w-3 h-3" />
+            <Plus className="w-3.5 h-3.5" />
             <span>新建</span>
           </button>
         </div>
 
         {creatingProject && (
-          <div className="mx-1 p-1.5 rounded-lg bg-[var(--cds-surface-1)] border border-[#c6613f]/40 space-y-1.5">
+          <div
+            data-cds="Card"
+            style={{ borderWidth: "var(--cds-ring-hairline)" }}
+            className="mx-1 p-2 rounded-xl bg-surface-2 border border-[var(--cds-border-accent)] space-y-2"
+          >
             <input
               type="text"
               autoFocus
               value={newProjectName}
               onChange={(e) => setNewProjectName(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") handleCreateSubmit();
                 if (e.key === "Escape") {
                   setCreatingProject(false);
@@ -238,16 +284,16 @@ export function Sidebar({
                 }
               }}
               placeholder="输入项目名称，回车创建"
-              className="w-full h-7 px-2 rounded-md bg-[var(--cds-surface-2)] text-xs text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] focus:outline-none border border-[var(--cds-alpha-2)] focus:border-[#c6613f]"
+              className="w-full h-8 px-2.5 rounded-lg bg-[var(--cds-surface-3)] text-[13px] text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] focus:outline-none border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)]"
             />
-            <div className="flex items-center justify-end gap-1">
+            <div className="flex items-center justify-end gap-1.5">
               <button
                 type="button"
                 onClick={() => {
                   setCreatingProject(false);
                   setNewProjectName("");
                 }}
-                className="h-5 px-2 rounded text-[10px] text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
+                className="h-7 px-2.5 rounded-md text-[12px] text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
               >
                 取消
               </button>
@@ -255,7 +301,7 @@ export function Sidebar({
                 type="button"
                 onClick={handleCreateSubmit}
                 disabled={!newProjectName.trim()}
-                className="h-5 px-2 rounded text-[10px] font-medium bg-[#c6613f] text-white disabled:opacity-40 cursor-pointer"
+                className="cds-btn-squish h-7 px-2.5 rounded-md text-[12px] font-medium bg-[var(--cds-fill-primary)] text-[var(--cds-on-primary)] hover:bg-[var(--cds-fill-primary-hover)] disabled:opacity-40 cursor-pointer"
               >
                 创建
               </button>
@@ -264,9 +310,9 @@ export function Sidebar({
         )}
 
         {projectsExpanded && (
-          <div className="space-y-1">
+          <div className="space-y-1.5 max-h-[172px] overflow-y-auto pr-0.5">
             {projects.length === 0 && !creatingProject ? (
-              <p className="px-2.5 py-1 text-[11px] text-[var(--cds-text-muted)] leading-relaxed">
+              <p className="px-2.5 py-1 text-[12.5px] text-[var(--cds-text-muted)] leading-relaxed">
                 点击“新建”创建项目，可组合多个文件夹合并审片。
               </p>
             ) : (
@@ -293,10 +339,12 @@ export function Sidebar({
                 return (
                   <div
                     key={proj.id}
+                    data-cds="Card"
+                    style={{ borderWidth: "var(--cds-ring-hairline)" }}
                     className={`rounded-xl border transition-colors ${
                       isActiveProj
-                        ? "bg-[var(--cds-surface-2)] border-[#c6613f]/50"
-                        : "bg-[var(--cds-alpha-1)]/40 border-transparent hover:border-[var(--cds-alpha-2)]"
+                        ? "bg-[var(--cds-surface-2)] border-[var(--cds-border-accent)]"
+                        : "ground-fill-card cds-painted border-transparent hover:border-[var(--cds-border)]"
                     }`}
                   >
                     {/* Project Header */}
@@ -309,13 +357,14 @@ export function Sidebar({
                           onChange={(e) => setEditProjectName(e.target.value)}
                           placeholder="项目名称"
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === "Enter" && editProjectName.trim()) {
                               onUpdateProjectMeta(proj.id, editProjectName.trim(), editProjectNote.trim());
                               setEditingProjectId(null);
                             }
                             if (e.key === "Escape") setEditingProjectId(null);
                           }}
-                          className="w-full h-6.5 px-2 rounded bg-[var(--cds-surface-1)] text-xs text-[var(--cds-text-primary)] border border-[var(--cds-alpha-2)] focus:border-[#c6613f] focus:outline-none"
+                          className="w-full h-7.5 px-2 rounded bg-[var(--cds-surface-3)] text-[13px] text-[var(--cds-text-primary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                         />
                         <input
                           type="text"
@@ -323,19 +372,20 @@ export function Sidebar({
                           onChange={(e) => setEditProjectNote(e.target.value)}
                           placeholder="项目备注（可选）"
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === "Enter" && editProjectName.trim()) {
                               onUpdateProjectMeta(proj.id, editProjectName.trim(), editProjectNote.trim());
                               setEditingProjectId(null);
                             }
                             if (e.key === "Escape") setEditingProjectId(null);
                           }}
-                          className="w-full h-6.5 px-2 rounded bg-[var(--cds-surface-1)] text-[11px] text-[var(--cds-text-secondary)] border border-[var(--cds-alpha-2)] focus:border-[#c6613f] focus:outline-none"
+                          className="w-full h-7.5 px-2 rounded bg-[var(--cds-surface-3)] text-[12px] text-[var(--cds-text-secondary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                         />
-                        <div className="flex justify-end gap-1">
+                        <div className="flex justify-end gap-1.5">
                           <button
                             type="button"
                             onClick={() => setEditingProjectId(null)}
-                            className="h-5 px-1.5 rounded text-[10px] text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
+                            className="h-6.5 px-2 rounded text-[12px] text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-1)] cursor-pointer"
                           >
                             取消
                           </button>
@@ -346,7 +396,7 @@ export function Sidebar({
                               onUpdateProjectMeta(proj.id, editProjectName.trim(), editProjectNote.trim());
                               setEditingProjectId(null);
                             }}
-                            className="h-5 px-2 rounded text-[10px] bg-[#c6613f] text-white cursor-pointer flex items-center gap-0.5"
+                            className="cds-btn-squish h-6.5 px-2.5 rounded text-[12px] bg-[var(--cds-fill-primary)] text-[var(--cds-on-primary)] cursor-pointer flex items-center gap-1"
                           >
                             <Check className="w-2.5 h-2.5" />
                             保存
@@ -358,13 +408,13 @@ export function Sidebar({
                         <button
                           type="button"
                           onClick={() => toggleProjectExpand(proj.id)}
-                          className="w-4 h-4 shrink-0 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                          className="w-6 h-6 shrink-0 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                           title={expanded ? "折叠" : "展开"}
                         >
                           {expanded ? (
-                            <ChevronDown className="w-3 h-3" />
+                            <ChevronDown className="w-3.5 h-3.5" />
                           ) : (
-                            <ChevronRight className="w-3 h-3" />
+                            <ChevronRight className="w-3.5 h-3.5" />
                           )}
                         </button>
                         <button
@@ -379,27 +429,29 @@ export function Sidebar({
                         >
                           <FolderKanban
                             className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                              isActiveProj ? "text-[#c6613f]" : "text-amber-500"
+                              isActiveProj
+                                ? "text-[var(--cds-text-accent)]"
+                                : "text-[var(--cds-status-warn)]"
                             }`}
                           />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1">
-                              <span className="text-xs font-medium text-[var(--cds-text-primary)] truncate">
+                              <span className="text-[13.5px] font-medium text-[var(--cds-text-primary)] truncate">
                                 {proj.name}
                               </span>
                             </div>
-                            <div className="text-[10px] text-[var(--cds-text-muted)] truncate">
+                            <div className="text-[12px] text-[var(--cds-text-muted)] truncate tabular-nums">
                               {proj.note ? `${proj.note} · ` : ""}
                               {proj.folders.length} 目录
                               {projTotal > 0 ? ` · ${projReviewed}/${projTotal}` : ""}
                             </div>
                           </div>
                         </button>
-                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                           <button
                             type="button"
                             onClick={() => onAddFolderToProject(proj.id)}
-                            className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[#c6613f] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-accent)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                             title="选择文件夹加入项目"
                           >
                             <FolderPlus className="w-3 h-3" />
@@ -411,7 +463,7 @@ export function Sidebar({
                               setEditProjectName(proj.name);
                               setEditProjectNote(proj.note);
                             }}
-                            className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                             title="修改项目名称或备注"
                           >
                             <Pencil className="w-3 h-3" />
@@ -419,7 +471,7 @@ export function Sidebar({
                           <button
                             type="button"
                             onClick={() => onDeleteProject(proj.id)}
-                            className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-status-reject)] hover:bg-[var(--cds-status-reject-bg)] cursor-pointer"
                             title="删除项目（不删除硬盘文件）"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -430,7 +482,7 @@ export function Sidebar({
 
                     {/* Project Child Folders */}
                     {expanded && (
-                      <div className="pl-5 pr-1.5 pb-1.5 space-y-0.5">
+                      <div className="pl-3 pr-1.5 pb-1.5 space-y-0.5">
                         {proj.folders.map((pf) => {
                           const pfNorm = normPath(pf.path);
                           const fKey = `${proj.id}::${pfNorm}`;
@@ -447,13 +499,17 @@ export function Sidebar({
                           return (
                             <div key={pf.path} className="space-y-1">
                               {isEditingF ? (
-                                <div className="p-1 rounded-lg bg-[var(--cds-surface-1)] border border-[#c6613f]/40 space-y-1">
+                                <div
+                                  style={{ borderWidth: "var(--cds-ring-hairline)" }}
+                                  className="p-1 rounded-lg bg-surface-2 border border-[var(--cds-border-accent)] space-y-1"
+                                >
                                   <input
                                     type="text"
                                     autoFocus
                                     value={editFolderNote}
                                     onChange={(e) => setEditFolderNote(e.target.value)}
                                     onKeyDown={(e) => {
+                                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                       if (e.key === "Enter") {
                                         onUpdateProjectFolderNote(proj.id, pf.path, editFolderNote.trim());
                                         setEditingFolderKey(null);
@@ -461,9 +517,9 @@ export function Sidebar({
                                       if (e.key === "Escape") setEditingFolderKey(null);
                                     }}
                                     placeholder={`备注名 (原目录: ${baseName})`}
-                                    className="w-full h-6 px-1.5 rounded bg-[var(--cds-surface-2)] text-[11px] text-[var(--cds-text-primary)] border border-[var(--cds-alpha-2)] focus:border-[#c6613f] focus:outline-none"
+                                    className="w-full h-7 px-2 rounded bg-[var(--cds-surface-3)] text-[12.5px] text-[var(--cds-text-primary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                                   />
-                                  <div className="flex items-center justify-between text-[10px]">
+                                  <div className="flex items-center justify-between text-[12px]">
                                     <span className="text-[var(--cds-text-muted)] truncate max-w-[100px]">
                                       原: {baseName}
                                     </span>
@@ -481,7 +537,7 @@ export function Sidebar({
                                           onUpdateProjectFolderNote(proj.id, pf.path, editFolderNote.trim());
                                           setEditingFolderKey(null);
                                         }}
-                                        className="px-1.5 py-0.5 rounded bg-[#c6613f] text-white cursor-pointer"
+                                        className="px-1.5 py-0.5 rounded bg-[var(--cds-fill-primary)] text-[var(--cds-on-primary)] cursor-pointer"
                                       >
                                         确定
                                       </button>
@@ -502,17 +558,17 @@ export function Sidebar({
                                     className="flex-1 min-w-0 text-left flex items-start gap-1.5 cursor-pointer"
                                     title={`${pf.path}${pf.note ? `\n备注: ${pf.note}` : ""}`}
                                   >
-                                    <Folder className="w-3 h-3 shrink-0 mt-0.5 text-sky-400" />
+                                    <Folder className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
                                     <div className="min-w-0 flex-1">
-                                      <div className="text-[11px] truncate leading-tight">
+                                      <div className="text-[13px] font-medium truncate leading-snug">
                                         {displayLabel}
                                       </div>
-                                      <div className="flex items-center gap-1.5 text-[10px] text-[var(--cds-text-muted)] truncate">
+                                      <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-muted)] truncate">
                                         {pf.note.trim() && (
-                                          <span className="truncate opacity-80">[{baseName}]</span>
+                                          <span className="truncate text-[var(--cds-text-muted)]">[{baseName}]</span>
                                         )}
                                         {hEntry && hEntry.total > 0 && (
-                                          <span className="tabular-nums shrink-0">
+                                          <span className="font-mono tabular-nums shrink-0">
                                             {hEntry.reviewed}/{hEntry.total} · ✓{hEntry.kept}
                                           </span>
                                         )}
@@ -527,25 +583,25 @@ export function Sidebar({
                                       )}
                                     </div>
                                   </button>
-                                  <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover/item:opacity-100 transition-opacity">
+                                  <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover/item:opacity-100 focus-within:opacity-100 transition-opacity">
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setEditingFolderKey(fKey);
                                         setEditFolderNote(pf.note);
                                       }}
-                                      className="w-4.5 h-4.5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                                      className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                                       title="修改文件夹备注（不修改原文件夹名称）"
                                     >
-                                      <Pencil className="w-2.5 h-2.5" />
+                                      <Pencil className="w-3 h-3" />
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => onRemoveFolderFromProject(proj.id, pf.path)}
-                                      className="w-4.5 h-4.5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                                      className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-status-reject)] hover:bg-[var(--cds-status-reject-bg)] cursor-pointer"
                                       title="从项目中移出"
                                     >
-                                      <X className="w-2.5 h-2.5" />
+                                      <X className="w-3 h-3" />
                                     </button>
                                   </div>
                                 </div>
@@ -554,20 +610,20 @@ export function Sidebar({
                           );
                         })}
 
-                        <div className="flex items-center gap-1 pt-0.5">
+                        <div className="flex items-center gap-1 pt-1">
                           <button
                             type="button"
                             onClick={() => onAddFolderToProject(proj.id)}
-                            className="flex-1 h-6 px-2 rounded-md text-[10px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-1)] flex items-center justify-center gap-1 cursor-pointer border border-dashed border-[var(--cds-alpha-2)]"
+                            className="cds-btn-squish flex-1 h-7 px-2.5 rounded-lg text-[12px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] bg-[var(--cds-fill-secondary)] hover:bg-[var(--cds-fill-secondary-hover)] flex items-center justify-center gap-1 cursor-pointer"
                           >
-                            <Plus className="w-2.5 h-2.5" />
+                            <Plus className="w-3 h-3" />
                             <span>添加文件夹</span>
                           </button>
                           {canQuickAddCurrent && (
                             <button
                               type="button"
                               onClick={() => onAddFolderToProject(proj.id, activePaths[0])}
-                              className="h-6 px-2 rounded-md text-[10px] text-[#c6613f] bg-[#c6613f]/10 hover:bg-[#c6613f]/20 cursor-pointer shrink-0"
+                              className="cds-btn-squish h-7 px-2.5 rounded-lg text-[12px] text-[var(--cds-text-accent)] bg-[var(--cds-accent-subtle)] hover:bg-[var(--cds-fill-accent)] hover:text-white cursor-pointer shrink-0 transition-colors"
                               title={`将当前目录加入 ${proj.name}`}
                             >
                               + 当前
@@ -585,30 +641,30 @@ export function Sidebar({
       </div>
 
       {/* History Folders Section */}
-      <div className="space-y-1">
+      <div className="space-y-1.5">
         <div className="px-1.5 flex items-center justify-between">
           <button
             type="button"
             onClick={() => setHistoryExpanded((v) => !v)}
-            className="flex items-center gap-1 text-[11px] font-medium text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] tracking-wide cursor-pointer"
+            className="flex items-center gap-1 text-[12px] font-semibold text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] tracking-wide cursor-pointer"
           >
             {historyExpanded ? (
-              <ChevronDown className="w-3 h-3" />
+              <ChevronDown className="w-3.5 h-3.5" />
             ) : (
-              <ChevronRight className="w-3 h-3" />
+              <ChevronRight className="w-3.5 h-3.5" />
             )}
-            <History className="w-3 h-3" />
+            <History className="w-3.5 h-3.5" />
             <span>历史文件夹</span>
             {history.length > 0 && (
-              <span className="text-[10px] opacity-75 tabular-nums">({history.length})</span>
+              <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums">({history.length})</span>
             )}
           </button>
         </div>
 
         {historyExpanded && (
-          <div className="space-y-1 max-h-[210px] overflow-y-auto pr-0.5">
+          <div className="space-y-1.5 max-h-[168px] overflow-y-auto pr-0.5 pb-1">
             {history.length === 0 ? (
-              <p className="px-2.5 py-1 text-[11px] text-[var(--cds-text-muted)] leading-relaxed">
+              <p className="px-2.5 py-1 text-[12.5px] text-[var(--cds-text-muted)] leading-relaxed">
                 打开文件夹审片后会自动保存进度到此处。
               </p>
             ) : (
@@ -625,13 +681,17 @@ export function Sidebar({
                 return (
                   <div key={entry.path} className="space-y-1">
                     {isEditingH ? (
-                      <div className="p-1.5 rounded-lg bg-[var(--cds-surface-1)] border border-[#c6613f]/40 space-y-1">
+                      <div
+                        style={{ borderWidth: "var(--cds-ring-hairline)" }}
+                        className="p-1.5 rounded-lg bg-surface-2 border border-[var(--cds-border-accent)] space-y-1"
+                      >
                         <input
                           type="text"
                           autoFocus
                           value={editHistoryNote}
                           onChange={(e) => setEditHistoryNote(e.target.value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === "Enter") {
                               onUpdateHistoryNote(entry.path, editHistoryNote.trim());
                               setEditingHistoryPath(null);
@@ -639,9 +699,9 @@ export function Sidebar({
                             if (e.key === "Escape") setEditingHistoryPath(null);
                           }}
                           placeholder={`备注名 (原目录: ${baseName})`}
-                          className="w-full h-6 px-1.5 rounded bg-[var(--cds-surface-2)] text-[11px] text-[var(--cds-text-primary)] border border-[var(--cds-alpha-2)] focus:border-[#c6613f] focus:outline-none"
+                          className="w-full h-7 px-2 rounded bg-[var(--cds-surface-3)] text-[12.5px] text-[var(--cds-text-primary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                         />
-                        <div className="flex items-center justify-between text-[10px]">
+                        <div className="flex items-center justify-between text-[12px]">
                           <span className="text-[var(--cds-text-muted)] truncate max-w-[105px]">
                             原: {baseName}
                           </span>
@@ -659,7 +719,7 @@ export function Sidebar({
                                 onUpdateHistoryNote(entry.path, editHistoryNote.trim());
                                 setEditingHistoryPath(null);
                               }}
-                              className="px-1.5 py-0.5 rounded bg-[#c6613f] text-white cursor-pointer"
+                              className="px-1.5 py-0.5 rounded bg-[var(--cds-fill-primary)] text-[var(--cds-on-primary)] cursor-pointer"
                             >
                               保存
                             </button>
@@ -668,7 +728,7 @@ export function Sidebar({
                       </div>
                     ) : (
                       <div
-                        style={isActiveH ? { boxShadow: "var(--cds-panel-shadow)" } : undefined}
+                        style={isActiveH ? { boxShadow: "inset 0 0 0 var(--cds-ring-hairline) var(--cds-border), var(--cds-panel-shadow)" } : undefined}
                         className={`group rounded-lg px-2 py-1.5 flex items-center gap-1 transition-colors ${
                           isActiveH
                             ? "bg-[var(--cds-surface-2)] text-[var(--cds-text-primary)]"
@@ -683,18 +743,18 @@ export function Sidebar({
                         >
                           <Folder
                             className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                              isActiveH ? "text-[#c6613f]" : "text-[var(--cds-text-muted)]"
+                              isActiveH ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"
                             }`}
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="text-xs font-medium truncate leading-tight">
+                            <div className="text-[13.5px] font-medium truncate leading-snug">
                               {displayLabel}
                             </div>
-                            <div className="flex items-center gap-1.5 text-[10px] text-[var(--cds-text-muted)] truncate mt-0.5">
+                            <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-muted)] truncate mt-0.5">
                               {entry.note.trim() && (
-                                <span className="truncate opacity-80">[{baseName}]</span>
+                                <span className="truncate text-[var(--cds-text-muted)]">[{baseName}]</span>
                               )}
-                              <span className="tabular-nums shrink-0">
+                              <span className="font-mono tabular-nums shrink-0">
                                 {entry.total > 0
                                   ? `已审 ${entry.reviewed}/${entry.total} · ✓${entry.kept}`
                                   : "尚未统计"}
@@ -710,14 +770,14 @@ export function Sidebar({
                             )}
                           </div>
                         </button>
-                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                           {projects.length > 0 && (
                             <button
                               type="button"
                               onClick={() =>
                                 setAssigningHistoryPath(isAssigning ? null : entry.path)
                               }
-                              className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[#c6613f] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                              className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-accent)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                               title="加入到项目"
                             >
                               <FolderPlus className="w-3 h-3" />
@@ -729,7 +789,7 @@ export function Sidebar({
                               setEditingHistoryPath(entry.path);
                               setEditHistoryNote(entry.note);
                             }}
-                            className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
                             title="修改备注名（不改变真实目录名）"
                           >
                             <Pencil className="w-3 h-3" />
@@ -737,7 +797,7 @@ export function Sidebar({
                           <button
                             type="button"
                             onClick={() => onRemoveHistoryEntry(entry.path)}
-                            className="w-5 h-5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-status-reject)] hover:bg-[var(--cds-status-reject-bg)] cursor-pointer"
                             title="从历史列表中移除（不删除原文件与审片记录）"
                           >
                             <X className="w-3 h-3" />
@@ -747,8 +807,8 @@ export function Sidebar({
                     )}
 
                     {isAssigning && projects.length > 0 && (
-                      <div className="mx-1 p-1.5 rounded-lg bg-[var(--cds-surface-1)] border border-[var(--cds-alpha-2)] flex flex-wrap gap-1">
-                        <span className="w-full text-[10px] text-[var(--cds-text-muted)]">
+                      <div className="mx-1 p-2 rounded-lg bg-[var(--cds-surface-1)] border border-[var(--cds-alpha-2)] flex flex-wrap gap-1.5">
+                        <span className="w-full text-[12px] text-[var(--cds-text-muted)]">
                           加入到项目：
                         </span>
                         {projects.map((p) => {
@@ -762,7 +822,7 @@ export function Sidebar({
                                 onAddFolderToProject(p.id, entry.path);
                                 setAssigningHistoryPath(null);
                               }}
-                              className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--cds-alpha-1)] hover:bg-[#c6613f]/20 text-[var(--cds-text-primary)] disabled:opacity-40 cursor-pointer truncate max-w-[110px]"
+                              className="px-2 py-0.5 rounded text-[12px] bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-accent-subtle)] hover:text-[var(--cds-text-accent)] text-[var(--cds-text-primary)] disabled:opacity-40 cursor-pointer truncate max-w-[130px] transition-colors"
                             >
                               {exists ? `✓ ${p.name}` : `+ ${p.name}`}
                             </button>
@@ -779,84 +839,247 @@ export function Sidebar({
       </div>
 
       {/* Media Type Section */}
-      <div className="space-y-0.5 border-t border-[var(--cds-alpha-2)] pt-3">
-        <div className="px-2.5 text-[11px] font-medium text-[var(--cds-text-muted)] tracking-wide mb-1">
+      <div className="space-y-1 border-t border-[var(--cds-alpha-2)] pt-3.5">
+        <div className="px-3 text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide mb-1">
           媒体库
         </div>
         {navBtn(
           typeFilter === "all",
           () => setTypeFilter("all"),
-          <Layers className="w-3.5 h-3.5 text-[#c6613f]" />,
+          <Layers className={`w-4 h-4 ${typeFilter === "all" ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
           "全部素材",
           stats.total
         )}
         {navBtn(
           typeFilter === "image",
           () => setTypeFilter("image"),
-          <ImageIcon className="w-3.5 h-3.5 text-sky-500" />,
+          <ImageIcon className={`w-4 h-4 ${typeFilter === "image" ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
           "照片 (JPG/RAW)",
           stats.images
         )}
         {navBtn(
           typeFilter === "video",
           () => setTypeFilter("video"),
-          <Film className="w-3.5 h-3.5 text-violet-500" />,
+          <Film className={`w-4 h-4 ${typeFilter === "video" ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
           "视频片段",
           stats.videos
         )}
       </div>
 
       {/* Review Status Section */}
-      <div className="space-y-0.5">
-        <div className="px-2.5 text-[11px] font-medium text-[var(--cds-text-muted)] tracking-wide mb-1">
+      <div className="space-y-1">
+        <div className="px-3 text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide mb-1">
           审片状态
         </div>
         {navBtn(
           statusFilter === "all",
           () => setStatusFilter("all"),
-          <span className="w-2 h-2 rounded-full bg-[var(--cds-text-muted)] ml-0.5 mr-1" />,
+          <span className="w-2.5 h-2.5 rounded-full bg-[var(--cds-text-muted)] ml-0.5 mr-1" />,
           "全部状态",
           stats.total
         )}
         {navBtn(
           statusFilter === "pending",
           () => setStatusFilter("pending"),
-          <Clock className="w-3.5 h-3.5 text-amber-500" />,
+          <Clock className="w-4 h-4 text-amber-500" />,
           "待审核",
           stats.pending
         )}
         {navBtn(
           statusFilter === "keep",
           () => setStatusFilter("keep"),
-          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />,
+          <CheckCircle2 className="w-4 h-4 text-emerald-500" />,
           "已保留",
           stats.keep
         )}
         {navBtn(
           statusFilter === "reject",
           () => setStatusFilter("reject"),
-          <XCircle className="w-3.5 h-3.5 text-rose-500" />,
+          <XCircle className="w-4 h-4 text-rose-500" />,
           "已去除",
           stats.reject
         )}
+
+        {stats.total > 0 && (
+          <div className="px-3 pt-2 space-y-2.5">
+            <div className="flex items-center justify-between text-[12.5px] text-[var(--cds-text-muted)]">
+              <span>
+                保留率{" "}
+                <strong className="font-mono text-[var(--cds-status-keep)] tabular-nums">
+                  {Math.round((stats.keep / stats.total) * 100)}%
+                </strong>
+              </span>
+              <span className="font-mono tabular-nums">
+                已审 {stats.keep + stats.reject}/{stats.total}
+              </span>
+            </div>
+            {stats.reject > 0 && (
+              <button
+                type="button"
+                onClick={onTrashRejected}
+                className="cds-press w-full h-8.5 rounded-xl bg-[var(--cds-status-reject-bg)] hover:bg-rose-600 text-[var(--cds-status-reject)] hover:text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                清理已去除 ({stats.reject}) 移入回收站
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
+      {/* Star Rating & Color Label Filter */}
+      {stats.total > 0 && (
+        <div className="space-y-2.5 border-t border-[var(--cds-alpha-2)] pt-3.5 px-2.5">
+          <div className="flex items-center justify-between text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide">
+            <span>星级与色标筛选</span>
+            {(ratingFilter > 0 ||
+              colorFilter !== "" ||
+              cameraFilter ||
+              lensFilter ||
+              dateFilter) && (
+              <button
+                type="button"
+                onClick={onResetFilters}
+                className="text-[var(--cds-text-accent)] hover:underline cursor-pointer"
+              >
+                重置
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {[0, 1, 3, 4, 5].map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setRatingFilter(ratingFilter === r && r > 0 ? 0 : r)}
+                className={`cds-btn-squish h-7 px-2.5 rounded-lg text-[12px] font-medium tabular-nums cursor-pointer transition-colors ${
+                  ratingFilter === r
+                    ? "bg-[var(--cds-fill-accent)] text-white"
+                    : "bg-[var(--cds-fill-secondary)] text-[var(--cds-text-secondary)] hover:bg-[var(--cds-fill-secondary-hover)]"
+                }`}
+              >
+                {r === 0 ? "全部" : r === 5 ? "★5" : `★${r}+`}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1 pt-0.5">
+            <button
+              type="button"
+              onClick={() => setColorFilter("")}
+              className={`h-7 px-2.5 rounded-lg text-[12px] cursor-pointer mr-0.5 ${
+                colorFilter === ""
+                  ? "bg-[var(--cds-alpha-2)] text-[var(--cds-text-primary)] font-medium"
+                  : "text-[var(--cds-text-muted)] hover:text-[var(--cds-text-secondary)]"
+              }`}
+            >
+              全色
+            </button>
+            {COLOR_LABELS.map((c) => {
+              const active = colorFilter === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-label={`仅显示${c.name}色标`}
+                  title={`仅显示${c.name}色标`}
+                  onClick={() => setColorFilter(active ? "" : c.id)}
+                  className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-1)] cursor-pointer transition-transform"
+                >
+                  <span
+                    className={`w-3.5 h-3.5 rounded-full ${c.bgClass} transition-transform ${
+                      active
+                        ? "ring-2 ring-[var(--cds-text-primary)] ring-offset-2 ring-offset-[var(--cds-surface-0)] scale-110"
+                        : "opacity-70 hover:opacity-100"
+                    }`}
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Camera / Lens / Shoot Date Filters */}
+      {(cameraOptions.length > 0 || lensOptions.length > 0 || dateOptions.length > 0) && (
+        <div className="space-y-2 border-t border-[var(--cds-alpha-2)] pt-3.5 px-2.5">
+          <div className="text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide">
+            相机参数筛选
+          </div>
+          {cameraOptions.length > 0 && (
+            <select
+              aria-label="按机身筛选"
+              value={cameraFilter}
+              onChange={(e) => setCameraFilter(e.target.value)}
+              style={{ boxShadow: "var(--cds-panel-shadow)" }}
+              className={`w-full h-8.5 px-2.5 rounded-lg bg-[var(--cds-surface-2)] text-[12.5px] text-[var(--cds-text-primary)] cursor-pointer ${
+                cameraFilter ? "ring-1 ring-[var(--cds-fill-accent)] font-medium" : ""
+              }`}
+            >
+              <option value="">全部机身 ({cameraOptions.length})</option>
+              {cameraOptions.map((cam) => (
+                <option key={cam} value={cam}>
+                  {cam}
+                </option>
+              ))}
+            </select>
+          )}
+          {lensOptions.length > 0 && (
+            <select
+              aria-label="按镜头或焦段筛选"
+              value={lensFilter}
+              onChange={(e) => setLensFilter(e.target.value)}
+              style={{ boxShadow: "var(--cds-panel-shadow)" }}
+              className={`w-full h-8.5 px-2.5 rounded-lg bg-[var(--cds-surface-2)] text-[12.5px] text-[var(--cds-text-primary)] cursor-pointer ${
+                lensFilter ? "ring-1 ring-[var(--cds-fill-accent)] font-medium" : ""
+              }`}
+            >
+              <option value="">全部镜头/焦段 ({lensOptions.length})</option>
+              {lensOptions.map((ln) => (
+                <option key={ln} value={ln}>
+                  {ln}
+                </option>
+              ))}
+            </select>
+          )}
+          {dateOptions.length > 0 && (
+            <select
+              aria-label="按拍摄日期筛选"
+              value={dateFilter}
+              onChange={(e) => setDateFilter(e.target.value)}
+              style={{ boxShadow: "var(--cds-panel-shadow)" }}
+              className={`w-full h-8.5 px-2.5 rounded-lg bg-[var(--cds-surface-2)] text-[12.5px] text-[var(--cds-text-primary)] cursor-pointer ${
+                dateFilter ? "ring-1 ring-[var(--cds-fill-accent)] font-medium" : ""
+              }`}
+            >
+              <option value="">全部拍摄日期 ({dateOptions.length})</option>
+              {dateOptions.map((dt) => (
+                <option key={dt} value={dt}>
+                  {dt}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
       {/* Tags Section */}
-      <div className="space-y-0.5">
-        <div className="px-2.5 flex items-center justify-between text-[11px] font-medium text-[var(--cds-text-muted)] tracking-wide mb-1">
+      <div className="space-y-1">
+        <div className="px-3 flex items-center justify-between text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide mb-1">
           <span>标签筛选</span>
           {tagFilter && (
             <button
               type="button"
               onClick={() => setTagFilter(null)}
-              className="text-[#c6613f] hover:underline cursor-pointer"
+              className="text-[var(--cds-text-accent)] hover:underline cursor-pointer"
             >
               清除
             </button>
           )}
         </div>
         {allTags.length === 0 ? (
-          <p className="px-2.5 text-[11px] text-[var(--cds-text-muted)] leading-relaxed">
+          <p className="px-3 text-[12.5px] text-[var(--cds-text-muted)] leading-relaxed">
             在右侧面板按 T 添加标签，即可在此快速筛选调用。
           </p>
         ) : (
@@ -864,7 +1087,7 @@ export function Sidebar({
             navBtn(
               tagFilter === t.name,
               () => setTagFilter(tagFilter === t.name ? null : t.name),
-              <Tag className="w-3.5 h-3.5 text-[#c6613f]" />,
+              <Tag className={`w-4 h-4 ${tagFilter === t.name ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
               t.name,
               t.count
             )
@@ -874,21 +1097,21 @@ export function Sidebar({
 
       {/* Cache Status Footer */}
       {cacheStats && (
-        <div className="mt-auto pt-3 border-t border-[var(--cds-alpha-2)] px-1.5 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-[var(--cds-text-muted)]">
+        <div className="mt-auto pt-3.5 border-t border-[var(--cds-alpha-2)] px-2 space-y-2">
+          <div className="flex items-center justify-between text-[12.5px] text-[var(--cds-text-muted)]">
             <span className="flex items-center gap-1.5">
-              <HardDrive className="w-3 h-3" />
+              <HardDrive className="w-3.5 h-3.5" />
               预览缓存
             </span>
-            <span className="tabular-nums">{formatMb(cacheStats.total_bytes)}</span>
+            <span className="font-mono tabular-nums">{formatMb(cacheStats.total_bytes)}</span>
           </div>
           {cacheStats.file_count > 0 && (
             <button
               type="button"
               onClick={onClearCache}
-              className="cds-press w-full h-7 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[11px] text-[var(--cds-text-secondary)] flex items-center justify-center gap-1 cursor-pointer"
+              className="cds-press w-full h-8 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[12.5px] text-[var(--cds-text-secondary)] flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Trash2 className="w-3 h-3" />
+              <Trash2 className="w-3.5 h-3.5" />
               清理缓存 ({cacheStats.file_count} 项)
             </button>
           )}

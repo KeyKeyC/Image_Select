@@ -1,7 +1,10 @@
+import type { ReactNode } from "react";
+
 export interface SegmentedTabItem<T extends string> {
   id: T;
   label: string;
   count?: number;
+  icon?: ReactNode;
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -9,6 +12,7 @@ interface SegmentedControlProps<T extends string> {
   value: T;
   onChange: (value: T) => void;
   ariaLabel: string;
+  size?: "sm" | "md";
   className?: string;
 }
 
@@ -17,6 +21,7 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   ariaLabel,
+  size = "md",
   className = "",
 }: SegmentedControlProps<T>) {
   const activeIndex = Math.max(
@@ -26,23 +31,24 @@ export function SegmentedControl<T extends string>({
 
   return (
     <div
+      data-cds="SegmentedControl"
+      data-segmented=""
+      data-pills={tabs.length}
       role="tablist"
       aria-label={ariaLabel}
-      className={`relative rounded-full flex items-stretch p-[1px] h-8 text-xs select-none ${className}`}
-      style={{
-        backgroundColor: "var(--cds-segmented-track)",
-        border: "1px solid var(--cds-alpha-2)",
-      }}
+      className={`relative rounded-full flex items-stretch p-[1px] select-none bg-[var(--cds-alpha-1)] ${
+        size === "sm" ? "h-8 text-[12.5px]" : "h-9 text-[13.5px]"
+      } ${className}`}
     >
       <div
         aria-hidden="true"
-        className="absolute top-[1px] bottom-[1px] rounded-full pointer-events-none"
+        data-cds-part="thumb"
+        className="absolute top-[1px] bottom-[1px] rounded-full pointer-events-none bg-[var(--cds-surface-2)]"
         style={{
           left: `calc(1px + ${activeIndex} * (100% - 2px) / ${tabs.length})`,
           width: `calc((100% - 2px) / ${tabs.length})`,
-          backgroundColor: "var(--cds-segmented-thumb)",
           boxShadow:
-            "inset 0 0 0 0.5px var(--cds-alpha-2), 0 1px 2px rgba(0, 0, 0, 0.12), 0 2px 6px -1px rgba(0, 0, 0, 0.08)",
+            "inset 0 0 0 var(--cds-ring-hairline) var(--cds-border), 0 1px 2px rgba(0, 0, 0, 0.08)",
           transition:
             "left var(--cds-dur-snap) var(--cds-ease-snap), width var(--cds-dur-snap) var(--cds-ease-snap)",
         }}
@@ -57,15 +63,20 @@ export function SegmentedControl<T extends string>({
             role="tab"
             aria-selected={isActive}
             onClick={() => onChange(tab.id)}
-            className={`relative z-10 flex-1 h-full flex items-center justify-center gap-1 px-2.5 rounded-full whitespace-nowrap cursor-pointer transition-colors duration-150 ${
+            className={`relative z-10 flex-1 h-full flex items-center justify-center gap-1.5 px-3 rounded-full whitespace-nowrap cursor-pointer transition-colors duration-150 ${
               isActive
                 ? "text-[var(--cds-text-primary)] font-medium"
                 : "text-[var(--cds-text-muted)] hover:text-[var(--cds-text-secondary)] font-normal"
             }`}
           >
-            <span>{tab.label}</span>
+            {tab.icon && (
+              <span className="cds-icon-optical shrink-0 flex items-center justify-center">
+                {tab.icon}
+              </span>
+            )}
+            <span className="truncate">{tab.label}</span>
             {tab.count !== undefined && (
-              <span className="text-[10px] tabular-nums opacity-75">
+              <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)]">
                 {tab.count}
               </span>
             )}
