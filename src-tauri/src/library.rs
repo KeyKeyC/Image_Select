@@ -211,7 +211,40 @@ pub struct LibraryStore {
     pub ai_config: AiConfig,
 }
 
+pub fn app_data_dir_fallback() -> Result<PathBuf, String> {
+    if let Ok(custom) = std::env::var("IMAGE_SELECT_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            fs::create_dir_all(&p).map_err(|e| format!("创建数据目录失败: {}", e))?;
+            return Ok(p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法定位 APPDATA 目录".to_string())?;
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+        .ok_or_else(|| "无法定位 Application Support 目录".to_string())?;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .ok_or_else(|| "无法定位数据目录".to_string())?;
+
+    let dir = base.join("com.imageselect.desktop");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {}", e))?;
+    Ok(dir)
+}
+
 fn library_file(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Ok(custom) = std::env::var("IMAGE_SELECT_DATA_DIR") {
+        if !custom.trim().is_empty() {
+            return app_data_dir_fallback().map(|d| d.join("library.json"));
+        }
+    }
     let dir = app
         .path()
         .app_data_dir()
@@ -220,17 +253,36 @@ fn library_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("library.json"))
 }
 
-pub fn load_library_sync(app: &AppHandle) -> Result<LibraryStore, String> {
-    let path = library_file(app)?;
+fn load_library_from_path(path: &PathBuf) -> Result<LibraryStore, String> {
     if !path.exists() {
         return Ok(LibraryStore::default());
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取项目库失败: {}", e))?;
+    let text = fs::read_to_string(path).map_err(|e| format!("读取项目库失败: {}", e))?;
     Ok(serde_json::from_str::<LibraryStore>(&text).unwrap_or_default())
+}
+
+fn save_library_to_path(path: &PathBuf, store: &LibraryStore) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| format!("保存项目库失败: {}", e))
+}
+
+pub fn load_library_sync(app: &AppHandle) -> Result<LibraryStore, String> {
+    let path = library_file(app)?;
+    load_library_from_path(&path)
 }
 
 pub fn save_library_sync(app: &AppHandle, store: &LibraryStore) -> Result<(), String> {
     let path = library_file(app)?;
-    let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| format!("保存项目库失败: {}", e))
+    save_library_to_path(&path, store)
+}
+
+pub fn load_library_standalone() -> Result<LibraryStore, String> {
+    let path = app_data_dir_fallback()?.join("library.json");
+    load_library_from_path(&path)
+}
+
+#[allow(dead_code)]
+pub fn save_library_standalone(store: &LibraryStore) -> Result<(), String> {
+    let path = app_data_dir_fallback()?.join("library.json");
+    save_library_to_path(&path, store)
 }

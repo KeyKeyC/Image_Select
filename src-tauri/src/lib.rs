@@ -3,6 +3,7 @@ mod db;
 mod focus;
 mod ingest;
 mod library;
+mod mcp;
 mod media;
 mod tutorial;
 mod video_ai;
@@ -170,7 +171,7 @@ async fn resolve_drop_path(path: String) -> Result<DropTarget, String> {
     .map_err(|e| format!("解析拖放路径异常: {}", e))?
 }
 
-fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Result<Vec<MediaItem>, String> {
+pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Result<Vec<MediaItem>, String> {
     let root = Path::new(dir_path);
     if !root.exists() || !root.is_dir() {
         return Err(format!("所选路径不是有效文件夹: {}", dir_path));
@@ -390,7 +391,7 @@ fn norm_dedup_key(raw: &str) -> String {
     }
 }
 
-fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaItem>, String> {
+pub(crate) fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaItem>, String> {
     let mut seen_dirs = std::collections::HashSet::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut merged = Vec::new();
@@ -440,60 +441,66 @@ async fn scan_folders(dir_paths: Vec<String>, recursive: bool) -> Result<Vec<Med
         .map_err(|e| format!("扫描任务异常: {}", e))?
 }
 
+pub(crate) fn save_item_changes_sync(
+    dir_path: Option<&str>,
+    changes: &[ScopedItemChange],
+    sync_xmp: bool,
+) -> Result<(), String> {
+    let mut grouped: std::collections::HashMap<String, Vec<db::ItemChange>> =
+        std::collections::HashMap::new();
+    for sc in changes {
+        let root = if !sc.root_dir.is_empty() {
+            sc.root_dir.clone()
+        } else {
+            dir_path
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| sc.change.dir_path.clone())
+        };
+        grouped.entry(root).or_default().push(sc.change.clone());
+    }
+
+    for (root_str, group_changes) in &grouped {
+        db::save_changes(Path::new(root_str), group_changes)?;
+    }
+
+    if sync_xmp {
+        for sc in changes {
+            let item = &sc.change;
+            if let Some(xmp_path) = xmp::xmp_path_for(
+                item.jpg_path.as_deref(),
+                item.raw_path.as_deref(),
+                item.video_path.as_deref(),
+            ) {
+                let has_data = item.status != "pending"
+                    || item.rating > 0
+                    || !item.color_label.is_empty()
+                    || !item.tags.is_empty()
+                    || !item.description.trim().is_empty();
+                if has_data || xmp_path.exists() {
+                    xmp::write_xmp(
+                        &xmp_path,
+                        &item.status,
+                        item.rating,
+                        &item.color_label,
+                        &item.tags,
+                        &item.description,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn save_item_changes(
     dir_path: Option<String>,
     changes: Vec<ScopedItemChange>,
     sync_xmp: bool,
 ) -> Result<(), String> {
-    spawn_blocking(move || {
-        let mut grouped: std::collections::HashMap<String, Vec<db::ItemChange>> =
-            std::collections::HashMap::new();
-        for sc in &changes {
-            let root = if !sc.root_dir.is_empty() {
-                sc.root_dir.clone()
-            } else {
-                dir_path
-                    .clone()
-                    .unwrap_or_else(|| sc.change.dir_path.clone())
-            };
-            grouped.entry(root).or_default().push(sc.change.clone());
-        }
-
-        for (root_str, group_changes) in &grouped {
-            db::save_changes(Path::new(root_str), group_changes)?;
-        }
-
-        if sync_xmp {
-            for sc in &changes {
-                let item = &sc.change;
-                if let Some(xmp_path) = xmp::xmp_path_for(
-                    item.jpg_path.as_deref(),
-                    item.raw_path.as_deref(),
-                    item.video_path.as_deref(),
-                ) {
-                    let has_data = item.status != "pending"
-                        || item.rating > 0
-                        || !item.color_label.is_empty()
-                        || !item.tags.is_empty()
-                        || !item.description.trim().is_empty();
-                    if has_data || xmp_path.exists() {
-                        xmp::write_xmp(
-                            &xmp_path,
-                            &item.status,
-                            item.rating,
-                            &item.color_label,
-                            &item.tags,
-                            &item.description,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("保存更改异常: {}", e))?
+    spawn_blocking(move || save_item_changes_sync(dir_path.as_deref(), &changes, sync_xmp))
+        .await
+        .map_err(|e| format!("保存更改异常: {}", e))?
 }
 
 #[tauri::command]
@@ -690,6 +697,61 @@ async fn get_thumbnail(path: String, is_raw: bool, is_video: bool) -> Result<Str
     .map_err(|e| format!("缩略图任务异常: {}", e))?
 }
 
+pub(crate) fn get_media_details_sync(
+    jpg_path: Option<&str>,
+    raw_path: Option<&str>,
+    video_path: Option<&str>,
+) -> Result<media::MediaDetails, String> {
+    if let Some(vid) = video_path {
+        let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
+        let thumb_file = thumb_dir.join(format!("v2_{}.jpg", cache_key_for_file(vid)));
+        let thumb_src = if thumb_file.exists() {
+            Some(thumb_file.to_string_lossy().to_string())
+        } else {
+            ensure_video_thumb_sync(vid, &thumb_dir, &thumb_file).ok()
+        };
+        let histogram = thumb_src
+            .as_deref()
+            .and_then(media::compute_histogram_from_path);
+        return Ok(media::MediaDetails {
+            exif: media::ExifInfo::default(),
+            histogram,
+            focus: None,
+        });
+    }
+
+    let exif_src = jpg_path.or(raw_path);
+    let exif = exif_src.map(media::read_exif_info).unwrap_or_default();
+    let focus = focus::extract_focus_overlay(jpg_path, raw_path);
+
+    // Compute histogram from cached thumbnail/preview for speed
+    let hist_src = if let Some(jpg) = jpg_path {
+        let thumb_file = std::env::temp_dir()
+            .join("image_select_cache")
+            .join("thumbs")
+            .join(format!("v2_{}.jpg", cache_key_for_file(jpg)));
+        if thumb_file.exists() {
+            Some(thumb_file.to_string_lossy().to_string())
+        } else {
+            Some(jpg.to_string())
+        }
+    } else if let Some(raw) = raw_path {
+        ensure_raw_preview_sync(raw).ok()
+    } else {
+        None
+    };
+
+    let histogram = hist_src
+        .as_deref()
+        .and_then(media::compute_histogram_from_path);
+
+    Ok(media::MediaDetails {
+        exif,
+        histogram,
+        focus,
+    })
+}
+
 #[tauri::command]
 async fn get_media_details(
     jpg_path: Option<String>,
@@ -697,54 +759,11 @@ async fn get_media_details(
     video_path: Option<String>,
 ) -> Result<media::MediaDetails, String> {
     spawn_blocking(move || {
-        if let Some(vid) = video_path {
-            let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
-            let thumb_file = thumb_dir.join(format!("v2_{}.jpg", cache_key_for_file(&vid)));
-            let thumb_src = if thumb_file.exists() {
-                Some(thumb_file.to_string_lossy().to_string())
-            } else {
-                ensure_video_thumb_sync(&vid, &thumb_dir, &thumb_file).ok()
-            };
-            let histogram = thumb_src
-                .as_deref()
-                .and_then(media::compute_histogram_from_path);
-            return Ok(media::MediaDetails {
-                exif: media::ExifInfo::default(),
-                histogram,
-                focus: None,
-            });
-        }
-
-        let exif_src = jpg_path.as_deref().or(raw_path.as_deref());
-        let exif = exif_src.map(media::read_exif_info).unwrap_or_default();
-        let focus = focus::extract_focus_overlay(jpg_path.as_deref(), raw_path.as_deref());
-
-        // Compute histogram from cached thumbnail/preview for speed
-        let hist_src = if let Some(jpg) = &jpg_path {
-            let thumb_file = std::env::temp_dir()
-                .join("image_select_cache")
-                .join("thumbs")
-                .join(format!("v2_{}.jpg", cache_key_for_file(jpg)));
-            if thumb_file.exists() {
-                Some(thumb_file.to_string_lossy().to_string())
-            } else {
-                Some(jpg.clone())
-            }
-        } else if let Some(raw) = &raw_path {
-            ensure_raw_preview_sync(raw).ok()
-        } else {
-            None
-        };
-
-        let histogram = hist_src
-            .as_deref()
-            .and_then(media::compute_histogram_from_path);
-
-        Ok(media::MediaDetails {
-            exif,
-            histogram,
-            focus,
-        })
+        get_media_details_sync(
+            jpg_path.as_deref(),
+            raw_path.as_deref(),
+            video_path.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("读取媒体信息异常: {}", e))?
@@ -903,6 +922,156 @@ fn resolve_extract_dest(
     }
 }
 
+pub(crate) fn extract_kept_files_sync(
+    app: Option<&tauri::AppHandle>,
+    items: Vec<ExtractItem>,
+    root_dir: &str,
+    target_dir: &str,
+    mode: &str,
+    raw_option: &str,
+    folder_layout: &str,
+) -> Result<ExtractResult, String> {
+    let target_root = Path::new(target_dir);
+    fs::create_dir_all(target_root).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    let is_move = mode == "move";
+    let total = items.len();
+    let multi_root = {
+        let mut roots = std::collections::HashSet::new();
+        for it in &items {
+            let r = if it.root_dir.is_empty() {
+                root_dir
+            } else {
+                it.root_dir.as_str()
+            };
+            if !r.is_empty() {
+                roots.insert(r.trim_end_matches(['/', '\\']).to_lowercase());
+            }
+        }
+        roots.len() > 1
+    };
+
+    let mut result = ExtractResult {
+        extracted_images: 0,
+        extracted_raws: 0,
+        extracted_videos: 0,
+        cancelled: false,
+        errors: Vec::new(),
+    };
+
+    for (idx, item) in items.into_iter().enumerate() {
+        if EXTRACT_CANCELLED.load(Ordering::SeqCst) {
+            result.cancelled = true;
+            break;
+        }
+
+        let item_root = if item.root_dir.is_empty() {
+            root_dir
+        } else {
+            item.root_dir.as_str()
+        };
+
+        let display_path = item
+            .jpg_path
+            .as_deref()
+            .or(item.raw_path.as_deref())
+            .or(item.video_path.as_deref())
+            .unwrap_or("");
+        let file_name = Path::new(display_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        if let Some(handle) = app {
+            let _ = handle.emit(
+                "extract-progress",
+                ExtractProgress {
+                    current: idx + 1,
+                    total,
+                    file_name,
+                },
+            );
+        }
+
+        if let Some(jpg) = &item.jpg_path {
+            if raw_option != "raw_only" {
+                let dest_dir = resolve_extract_dest(
+                    target_root,
+                    item_root,
+                    &item,
+                    folder_layout,
+                    "JPG",
+                    multi_root,
+                );
+                match transfer_file(Path::new(jpg), &dest_dir, is_move) {
+                    Ok(_) => result.extracted_images += 1,
+                    Err(e) => result.errors.push(format!("{}: {}", jpg, e)),
+                }
+            }
+        }
+
+        if let Some(raw) = &item.raw_path {
+            if raw_option != "jpg_only" {
+                let dest_dir = resolve_extract_dest(
+                    target_root,
+                    item_root,
+                    &item,
+                    folder_layout,
+                    "RAW",
+                    multi_root,
+                );
+                match transfer_file(Path::new(raw), &dest_dir, is_move) {
+                    Ok(_) => result.extracted_raws += 1,
+                    Err(e) => result.errors.push(format!("{}: {}", raw, e)),
+                }
+            }
+        }
+
+        if let Some(vid) = &item.video_path {
+            let dest_dir = resolve_extract_dest(
+                target_root,
+                item_root,
+                &item,
+                folder_layout,
+                "Video",
+                multi_root,
+            );
+            match transfer_file(Path::new(vid), &dest_dir, is_move) {
+                Ok(_) => result.extracted_videos += 1,
+                Err(e) => result.errors.push(format!("{}: {}", vid, e)),
+            }
+        }
+
+        if let Some(xmp_src) = xmp::xmp_path_for(
+            item.jpg_path.as_deref(),
+            item.raw_path.as_deref(),
+            item.video_path.as_deref(),
+        ) {
+            if xmp_src.exists() {
+                let type_sub = if item.raw_path.is_some() && raw_option != "jpg_only" {
+                    "RAW"
+                } else if item.jpg_path.is_some() {
+                    "JPG"
+                } else {
+                    "Video"
+                };
+                let xmp_dest_dir = resolve_extract_dest(
+                    target_root,
+                    item_root,
+                    &item,
+                    folder_layout,
+                    type_sub,
+                    multi_root,
+                );
+                let _ = transfer_file(&xmp_src, &xmp_dest_dir, is_move);
+            }
+        }
+    }
+
+    Ok(result)
+}
+
 #[tauri::command]
 async fn extract_kept_files(
     app: tauri::AppHandle,
@@ -916,143 +1085,15 @@ async fn extract_kept_files(
     EXTRACT_CANCELLED.store(false, Ordering::SeqCst);
 
     spawn_blocking(move || {
-        let target_root = Path::new(&target_dir);
-        fs::create_dir_all(target_root).map_err(|e| format!("无法创建目标目录: {}", e))?;
-
-        let is_move = mode == "move";
-        let total = items.len();
-        let multi_root = {
-            let mut roots = std::collections::HashSet::new();
-            for it in &items {
-                let r = if it.root_dir.is_empty() {
-                    root_dir.as_str()
-                } else {
-                    it.root_dir.as_str()
-                };
-                if !r.is_empty() {
-                    roots.insert(r.trim_end_matches(['/', '\\']).to_lowercase());
-                }
-            }
-            roots.len() > 1
-        };
-
-        let mut result = ExtractResult {
-            extracted_images: 0,
-            extracted_raws: 0,
-            extracted_videos: 0,
-            cancelled: false,
-            errors: Vec::new(),
-        };
-
-        for (idx, item) in items.into_iter().enumerate() {
-            if EXTRACT_CANCELLED.load(Ordering::SeqCst) {
-                result.cancelled = true;
-                break;
-            }
-
-            let item_root = if item.root_dir.is_empty() {
-                root_dir.as_str()
-            } else {
-                item.root_dir.as_str()
-            };
-
-            let display_path = item
-                .jpg_path
-                .as_deref()
-                .or(item.raw_path.as_deref())
-                .or(item.video_path.as_deref())
-                .unwrap_or("");
-            let file_name = Path::new(display_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            let _ = app.emit(
-                "extract-progress",
-                ExtractProgress {
-                    current: idx + 1,
-                    total,
-                    file_name,
-                },
-            );
-
-            if let Some(jpg) = &item.jpg_path {
-                if raw_option != "raw_only" {
-                    let dest_dir = resolve_extract_dest(
-                        target_root,
-                        item_root,
-                        &item,
-                        &folder_layout,
-                        "JPG",
-                        multi_root,
-                    );
-                    match transfer_file(Path::new(jpg), &dest_dir, is_move) {
-                        Ok(_) => result.extracted_images += 1,
-                        Err(e) => result.errors.push(format!("{}: {}", jpg, e)),
-                    }
-                }
-            }
-
-            if let Some(raw) = &item.raw_path {
-                if raw_option != "jpg_only" {
-                    let dest_dir = resolve_extract_dest(
-                        target_root,
-                        item_root,
-                        &item,
-                        &folder_layout,
-                        "RAW",
-                        multi_root,
-                    );
-                    match transfer_file(Path::new(raw), &dest_dir, is_move) {
-                        Ok(_) => result.extracted_raws += 1,
-                        Err(e) => result.errors.push(format!("{}: {}", raw, e)),
-                    }
-                }
-            }
-
-            if let Some(vid) = &item.video_path {
-                let dest_dir = resolve_extract_dest(
-                    target_root,
-                    item_root,
-                    &item,
-                    &folder_layout,
-                    "Video",
-                    multi_root,
-                );
-                match transfer_file(Path::new(vid), &dest_dir, is_move) {
-                    Ok(_) => result.extracted_videos += 1,
-                    Err(e) => result.errors.push(format!("{}: {}", vid, e)),
-                }
-            }
-
-            if let Some(xmp_src) = xmp::xmp_path_for(
-                item.jpg_path.as_deref(),
-                item.raw_path.as_deref(),
-                item.video_path.as_deref(),
-            ) {
-                if xmp_src.exists() {
-                    let type_sub = if item.raw_path.is_some() && raw_option != "jpg_only" {
-                        "RAW"
-                    } else if item.jpg_path.is_some() {
-                        "JPG"
-                    } else {
-                        "Video"
-                    };
-                    let xmp_dest_dir = resolve_extract_dest(
-                        target_root,
-                        item_root,
-                        &item,
-                        &folder_layout,
-                        type_sub,
-                        multi_root,
-                    );
-                    let _ = transfer_file(&xmp_src, &xmp_dest_dir, is_move);
-                }
-            }
-        }
-
-        Ok(result)
+        extract_kept_files_sync(
+            Some(&app),
+            items,
+            &root_dir,
+            &target_dir,
+            &mode,
+            &raw_option,
+            &folder_layout,
+        )
     })
     .await
     .map_err(|e| format!("提取任务异常: {}", e))?
@@ -1718,34 +1759,38 @@ pub struct SharpnessTarget {
     pub raw_path: Option<String>,
 }
 
+pub(crate) fn analyze_sharpness_batch_sync(
+    items: &[SharpnessTarget],
+) -> Result<Vec<focus::SharpnessScore>, String> {
+    let mut results = Vec::with_capacity(items.len());
+    for target in items {
+        let Ok(img) = decode_oriented_display_image(
+            target.jpg_path.as_deref(),
+            target.raw_path.as_deref(),
+        ) else {
+            continue;
+        };
+        let focus_meta =
+            focus::extract_focus_overlay(target.jpg_path.as_deref(), target.raw_path.as_deref());
+        let af_boxes = focus_meta.as_ref().map(|m| m.boxes.as_slice());
+        let (score, hx, hy) = focus::compute_sharpness_and_hotspot(&img, af_boxes);
+        results.push(focus::SharpnessScore {
+            id: target.id.clone(),
+            score,
+            hotspot_x: hx,
+            hotspot_y: hy,
+        });
+    }
+    Ok(results)
+}
+
 #[tauri::command]
 async fn analyze_sharpness_batch(
     items: Vec<SharpnessTarget>,
 ) -> Result<Vec<focus::SharpnessScore>, String> {
-    spawn_blocking(move || {
-        let mut results = Vec::with_capacity(items.len());
-        for target in items {
-            let Ok(img) = decode_oriented_display_image(
-                target.jpg_path.as_deref(),
-                target.raw_path.as_deref(),
-            ) else {
-                continue;
-            };
-            let focus_meta =
-                focus::extract_focus_overlay(target.jpg_path.as_deref(), target.raw_path.as_deref());
-            let af_boxes = focus_meta.as_ref().map(|m| m.boxes.as_slice());
-            let (score, hx, hy) = focus::compute_sharpness_and_hotspot(&img, af_boxes);
-            results.push(focus::SharpnessScore {
-                id: target.id,
-                score,
-                hotspot_x: hx,
-                hotspot_y: hy,
-            });
-        }
-        Ok(results)
-    })
-    .await
-    .map_err(|e| format!("锐度分析任务异常: {}", e))?
+    spawn_blocking(move || analyze_sharpness_batch_sync(&items))
+        .await
+        .map_err(|e| format!("锐度分析任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1779,9 +1824,28 @@ async fn get_focus_crop_preview(
     .map_err(|e| format!("生成 1:1 焦点特写失败: {}", e))?
 }
 
+pub fn run_mcp_stdio() {
+    mcp::run_mcp_stdio();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let bridge_state = mcp::new_bridge_state();
+    let bridge_for_setup = Arc::clone(&bridge_state);
+    let bridge_for_exit = Arc::clone(&bridge_state);
+
     tauri::Builder::default()
+        .manage(bridge_state)
+        .setup(move |app| {
+            mcp::start_ui_bridge(app.handle().clone(), bridge_for_setup);
+            Ok(())
+        })
+        .on_window_event(move |_window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let port = bridge_for_exit.port.lock().ok().map(|p| *p).filter(|&p| p > 0);
+                mcp::cleanup_bridge_file(port);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             pick_folder,
             pick_scope_file,
@@ -1819,7 +1883,8 @@ pub fn run() {
             ai::cancel_ai_review,
             ai::ai_pick_best_in_burst,
             video_ai::import_tag_scope_file,
-            video_ai::probe_ai_video_env
+            video_ai::probe_ai_video_env,
+            mcp::mcp_bridge_reply
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
