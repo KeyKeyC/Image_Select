@@ -61,6 +61,22 @@
 - **批量初筛与双应用模式**：支持连通性测试、图片分辨率（`768 / 1024 / 1536 px`）与批次上限控制、实时进度与中途取消；提供**「仅生成建议（安全预览）」**（单张/一键采纳）与**「自动写入星级/标签/状态」**，所有写入均支持 `Ctrl+Z` 撤销并同步 `.xmp`。
 - **AI 连拍优选与检查器联动**：并排对比支持**「AI 优选」**结合局部锐度与视觉评估标出最佳抓拍；检查器同时支持单张照片、单段视频（**「AI 视频审片」**）与混选多素材一键启动 AI 审片。
 
+### 8. MCP（Model Context Protocol）Agent 操控与无头/联动双模 (`mcp.rs`)
+- **单文件 `--mcp` 无头服务**：以 `image-select --mcp` 启动时自动作为标准 **MCP `stdio` JSON-RPC 2.0** 服务端运行（不弹出桌面窗口），即使桌面端未打开，外部 AI Agent（如 Antigravity、Claude Code、Cursor 等）也可直接扫描图库、搜索 FTS5 索引、分析局部锐度、获取图片或视频多关键帧多模态预览、打标写 `.xmp` 及预演/提取成对素材。
+- **桌面端实时 UI 控制桥**：当桌面窗口已打开时，后端自动在仅限本机的 `127.0.0.1` 随机端口开启 Bearer Token 鉴权控制桥（信息写入 `%APPDATA%\com.imageselect.desktop\mcp_bridge.json`）；Agent 调用支持 UI 联动的工具时可实时遥控软件打开目录/项目、切换视图与筛选条件，并在写入选片状态时压入桌面端 `Ctrl+Z` 撤销栈。
+- **已暴露的 14 个工具与安全护栏**：提供 `get_app_state`、`list_library`、`open_folder`、`open_project`、`scan_media`、`search_media`、`set_ui_view`、`get_media_details`、`get_media_preview`、`analyze_sharpness`、`update_media_cull`、`import_tag_scope`、`extract_kept_files`（支持 `dry_run`）、`undo_last_ui_action`。所有库摘要返回均会脱敏剥离 `ai_config.api_key`，且**刻意不暴露**移入回收站或删文件类工具。
+
+  ```json
+  {
+    "mcpServers": {
+      "image-select": {
+        "command": "<path-to-image-select-executable>",
+        "args": ["--mcp"]
+      }
+    }
+  }
+  ```
+
 ---
 
 ## 键盘快捷键
@@ -95,7 +111,7 @@ Image_Select/
 ├── package.json                  # 前端依赖与 Vite/Tauri 脚本
 ├── src/
 │   ├── main.tsx                  # 应用入口与 Apple/Claude 离线可变字体挂载 (Inter / Newsreader / JetBrains Mono)
-│   ├── App.tsx                   # 主应用状态机、快捷键、多目录加载与进度自动保存
+│   ├── App.tsx                   # 主应用状态机、快捷键、多目录加载、进度自动保存与 MCP UI 控制响应
 │   ├── types.ts                  # MediaItem / HistoryEntry / Project / LibraryStore 等类型定义
 │   ├── index.css                 # 方案 A 苹果暗房双主题配色系统、CDS v5 角色语义与自适应直方图变量
 │   ├── utils/
@@ -124,8 +140,9 @@ Image_Select/
     ├── Cargo.toml                # Rust 依赖 (tauri 2, rusqlite bundled, reqwest 0.12, zip 2, windows 0.62 MediaFoundation, image)
     ├── tauri.conf.json           # 窗口配置、暗黑背景色及 assetProtocol 作用域
     └── src/
-        ├── main.rs               # Windows GUI 入口（release 下隐藏控制台黑框）
+        ├── main.rs               # Windows GUI / `--mcp` 无头服务入口（release 下隐藏控制台黑框）
         ├── lib.rs                # 扫描配对、Win32/macOS 原生文件/目录选框、缩略图/RAW 预览、提取与测试
+        ├── mcp.rs                # MCP stdio JSON-RPC 2.0 服务端与 127.0.0.1 Bearer 鉴权 UI 控制桥
         ├── ai.rs                 # 多协议 AI 视觉审片引擎（OpenAI 兼容 / Gemini Files API 原生视频 / Ollama）
         ├── video_ai.rs           # Word (.docx) / TXT 标签范围解析、MP4 时长探测、ffmpeg / Windows MF 抽帧与低清代理转码
         ├── db.rs                 # 每目录 SQLite WAL + FTS5 全文检索（含旧 JSON 迁移）
