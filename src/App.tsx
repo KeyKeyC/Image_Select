@@ -2547,6 +2547,266 @@ export default function App() {
     }
   }, [viewMode, activePreviewSrc, activeItem?.id]);
 
+  // Live UI Control Bridge listener for Option 2 MCP (`image-select --mcp`)
+  const mcpUiHandlerRef = useRef<
+    (action: string, args: Record<string, unknown>) => Promise<unknown>
+  >(async () => null);
+
+  mcpUiHandlerRef.current = async (action, args) => {
+    const buildSnapshot = () => {
+      const curItems = latestItemsRef.current;
+      const keptCount = curItems.filter((i) => i.status === "keep").length;
+      const rejectedCount = curItems.filter((i) => i.status === "reject").length;
+      return {
+        active_paths: activePaths,
+        active_project_id: activeProjectId,
+        view_mode: viewMode,
+        selected_id: selectedId,
+        selected_ids: selectedIds,
+        status_filter: statusFilter,
+        type_filter: typeFilter,
+        tag_filter: tagFilter,
+        search_query: searchQuery,
+        total_items: curItems.length,
+        filtered_items_count: filteredItems.length,
+        kept_count: keptCount,
+        rejected_count: rejectedCount,
+        pending_count: curItems.length - keptCount - rejectedCount,
+        focus_assist: focusAssistOn,
+        exposure_clipping: showExposureZebra,
+      };
+    };
+
+    switch (action) {
+      case "get_ui_state":
+        return buildSnapshot();
+
+      case "open_folder": {
+        const dirPath = String(args.dir_path ?? "").trim();
+        if (!dirPath) throw new Error("缺少 dir_path");
+        const rec = Boolean(args.recursive);
+        const focusFile =
+          typeof args.focus_file === "string" ? args.focus_file : null;
+        await loadDirectories([dirPath], rec, null, focusFile);
+        return {
+          opened: dirPath,
+          total: latestItemsRef.current.length,
+          selected_id: latestItemsRef.current[0]?.id ?? null,
+        };
+      }
+
+      case "open_project": {
+        const projId = String(args.project_id ?? "").trim();
+        if (!projId) throw new Error("缺少 project_id");
+        handleOpenProject(projId);
+        return { opened_project_id: projId };
+      }
+
+      case "set_ui_view": {
+        if (
+          args.view_mode === "grid" ||
+          args.view_mode === "single" ||
+          args.view_mode === "compare"
+        ) {
+          setViewMode(args.view_mode);
+        }
+        if (
+          args.status_filter === "all" ||
+          args.status_filter === "pending" ||
+          args.status_filter === "keep" ||
+          args.status_filter === "reject"
+        ) {
+          setStatusFilter(args.status_filter);
+        }
+        if (
+          args.type_filter === "all" ||
+          args.type_filter === "image" ||
+          args.type_filter === "video"
+        ) {
+          setTypeFilter(args.type_filter);
+        }
+        if (args.tag_filter !== undefined) {
+          setTagFilter(
+            typeof args.tag_filter === "string" && args.tag_filter.trim()
+              ? args.tag_filter.trim()
+              : null
+          );
+        }
+        if (typeof args.search_query === "string") {
+          setSearchQuery(args.search_query);
+        }
+        if (typeof args.focus_assist === "boolean") {
+          setFocusAssistOn(args.focus_assist);
+        }
+        if (typeof args.exposure_clipping === "boolean") {
+          setShowExposureZebra(args.exposure_clipping);
+        }
+        if (Array.isArray(args.selected_ids)) {
+          const nextSel = args.selected_ids.filter(
+            (x): x is string => typeof x === "string"
+          );
+          setSelectedIds(nextSel);
+          const nextActive =
+            typeof args.active_id === "string"
+              ? args.active_id
+              : nextSel[0] ?? null;
+          setSelectedId(nextActive);
+          resetZoom();
+        } else if (typeof args.active_id === "string" && args.active_id.trim()) {
+          setSelectedId(args.active_id);
+          setSelectedIds([args.active_id]);
+          resetZoom();
+        }
+        showToast("已同步 Agent 视图定位");
+        return { applied: true, snapshot: buildSnapshot() };
+      }
+
+      case "update_items": {
+        const rawUpdates = Array.isArray(args.updates) ? args.updates : [];
+        const updateMap = new Map<string, Record<string, unknown>>();
+        for (const row of rawUpdates) {
+          if (row && typeof row === "object" && typeof (row as { id?: unknown }).id === "string") {
+            updateMap.set((row as { id: string }).id, row as Record<string, unknown>);
+          }
+        }
+        if (updateMap.size === 0) {
+          return { updated: 0, updated_ids: [] };
+        }
+
+        const curItems = latestItemsRef.current;
+        const entries: HistoryEntry[] = [];
+        const changedIds: string[] = [];
+
+        const nextItems = curItems.map((item) => {
+          const upd = updateMap.get(item.id);
+          if (!upd) return item;
+
+          const nextStatus: MediaStatus =
+            upd.status === "keep" ||
+            upd.status === "reject" ||
+            upd.status === "pending"
+              ? upd.status
+              : item.status;
+          const nextRating =
+            typeof upd.rating === "number"
+              ? Math.max(0, Math.min(5, Math.round(upd.rating)))
+              : item.rating ?? 0;
+          const nextColor: ColorLabel =
+            upd.color_label === "" ||
+            upd.color_label === "red" ||
+            upd.color_label === "yellow" ||
+            upd.color_label === "green" ||
+            upd.color_label === "blue" ||
+            upd.color_label === "purple"
+              ? upd.color_label
+              : item.color_label ?? "";
+          const nextDesc =
+            typeof upd.description === "string"
+              ? upd.description
+              : item.description;
+
+          let nextTags = Array.isArray(upd.tags)
+            ? Array.from(
+                new Set(
+                  upd.tags
+                    .filter((t): t is string => typeof t === "string")
+                    .map((t) => t.trim().replace(/^#+/, "").trim())
+                    .filter(Boolean)
+                )
+              )
+            : [...item.tags];
+
+          if (Array.isArray(upd.add_tags)) {
+            for (const rawT of upd.add_tags) {
+              if (typeof rawT !== "string") continue;
+              const clean = rawT.trim().replace(/^#+/, "").trim();
+              if (clean && !nextTags.includes(clean)) nextTags.push(clean);
+            }
+          }
+          if (Array.isArray(upd.remove_tags)) {
+            const remSet = new Set(
+              upd.remove_tags
+                .filter((t): t is string => typeof t === "string")
+                .map((t) => t.trim().replace(/^#+/, "").trim())
+            );
+            nextTags = nextTags.filter((t) => !remSet.has(t));
+          }
+
+          entries.push({
+            id: item.id,
+            prevStatus: item.status,
+            nextStatus,
+            prevTags: item.tags,
+            nextTags,
+            prevRating: item.rating ?? 0,
+            nextRating,
+            prevColor: item.color_label ?? "",
+            nextColor,
+            prevDescription: item.description,
+            nextDescription: nextDesc,
+          });
+          changedIds.push(item.id);
+          return {
+            ...item,
+            status: nextStatus,
+            rating: nextRating,
+            color_label: nextColor,
+            tags: nextTags,
+            description: nextDesc,
+          };
+        });
+
+        if (changedIds.length > 0) {
+          pushUndo(entries);
+          setItems(nextItems);
+          persistChanges(nextItems, changedIds);
+          await flushPendingSaves();
+          showToast(`Agent 已更新 ${changedIds.length} 项素材（${MOD_KEY}+Z 可撤销）`);
+        }
+        return { updated: changedIds.length, updated_ids: changedIds };
+      }
+
+      case "undo_redo": {
+        const dir = args.direction === "redo" ? "redo" : "undo";
+        if (dir === "redo") handleRedo();
+        else handleUndo();
+        return { direction: dir, executed: true };
+      }
+
+      default:
+        throw new Error(`未知桌面控制指令: ${action}`);
+    }
+  };
+
+  useEffect(() => {
+    let unlistenMcp: (() => void) | undefined;
+    listen<{ request_id: string; action: string; args?: Record<string, unknown> }>(
+      "mcp-ui-command",
+      async (ev) => {
+        const { request_id, action, args } = ev.payload;
+        try {
+          const payload = await mcpUiHandlerRef.current(action, args ?? {});
+          await invoke("mcp_bridge_reply", {
+            requestId: request_id,
+            ok: true,
+            payload: payload ?? null,
+          });
+        } catch (err) {
+          await invoke("mcp_bridge_reply", {
+            requestId: request_id,
+            ok: false,
+            payload: String(err),
+          });
+        }
+      }
+    ).then((fn) => {
+      unlistenMcp = fn;
+    });
+    return () => {
+      unlistenMcp?.();
+    };
+  }, []);
+
   return (
     <div className="relative flex flex-col h-screen w-screen overflow-hidden bg-[var(--cds-surface-0)] text-[var(--cds-text-primary)]">
       {/* Drag-and-Drop Overlay */}
