@@ -62,20 +62,9 @@
 - **AI 连拍优选与检查器联动**：并排对比支持**「AI 优选」**结合局部锐度与视觉评估标出最佳抓拍；检查器同时支持单张照片、单段视频（**「AI 视频审片」**）与混选多素材一键启动 AI 审片。
 
 ### 8. MCP（Model Context Protocol）Agent 操控与无头/联动双模 (`mcp.rs`)
-- **单文件 `--mcp` 无头服务**：以 `image-select --mcp` 启动时自动作为标准 **MCP `stdio` JSON-RPC 2.0** 服务端运行（不弹出桌面窗口），即使桌面端未打开，外部 AI Agent（如 Antigravity、Claude Code、Cursor 等）也可直接扫描图库、搜索 FTS5 索引、分析局部锐度、获取图片或视频多关键帧多模态预览、打标写 `.xmp` 及预演/提取成对素材。
-- **桌面端实时 UI 控制桥**：当桌面窗口已打开时，后端自动在仅限本机的 `127.0.0.1` 随机端口开启 Bearer Token 鉴权控制桥（信息写入 `%APPDATA%\com.imageselect.desktop\mcp_bridge.json`）；Agent 调用支持 UI 联动的工具时可实时遥控软件打开目录/项目、切换视图与筛选条件，并在写入选片状态时压入桌面端 `Ctrl+Z` 撤销栈。
-- **已暴露的 14 个工具与安全护栏**：提供 `get_app_state`、`list_library`、`open_folder`、`open_project`、`scan_media`、`search_media`、`set_ui_view`、`get_media_details`、`get_media_preview`、`analyze_sharpness`、`update_media_cull`、`import_tag_scope`、`extract_kept_files`（支持 `dry_run`）、`undo_last_ui_action`。所有库摘要返回均会脱敏剥离 `ai_config.api_key`，且**刻意不暴露**移入回收站或删文件类工具。
-
-  ```json
-  {
-    "mcpServers": {
-      "image-select": {
-        "command": "<path-to-image-select-executable>",
-        "args": ["--mcp"]
-      }
-    }
-  }
-  ```
+- **单文件 `--mcp` 无头服务**：以 `image-select --mcp` 启动时自动作为标准 **MCP `stdio` JSON-RPC 2.0** 服务端运行（不弹出桌面窗口），即使桌面端未打开，外部 AI Agent（Antigravity、Claude Code、Cursor 等）也可直接扫描图库、搜索 FTS5 索引、分析局部锐度、获取照片或视频多关键帧多模态预览、打标写 `.xmp` 及预演/提取成对素材。
+- **桌面端实时 UI 控制桥**：当桌面窗口已打开时，后端自动在仅限本机的 `127.0.0.1` 随机端口开启 Bearer Token 鉴权控制桥（连接信息写入应用数据目录下的 `mcp_bridge.json`）；Agent 可实时遥控桌面端打开目录/项目、切换视图与筛选条件，并在写入选片标记时原子压入 `Ctrl+Z` 撤销栈。
+- **14 个工具与安全护栏**：提供目录/项目扫描、FTS5 检索、EXIF/直方图分析、多模态看图/看视频关键帧、局部锐度排序、审片打标（`keep` / `reject` / 星级 / 色标 / 标签 / `.xmp`）、Word/TXT 标签词库导入、`dry_run` 提取与桌面撤销。所有库摘要均剥离 `ai_config.api_key`，且**不暴露**移入回收站或删文件类工具（详细配置见下方「[MCP 使用指南](#mcp-使用指南外部-agent-接入与操控)」）。
 
 ---
 
@@ -100,6 +89,102 @@
 | | `Ctrl + A` / `Esc` | 全选当前筛选结果 / 取消多选或复位缩放 |
 | | `Ctrl + C` | 复制选中文件到系统剪贴板 |
 | | `?` | 打开快捷键速查弹窗 |
+
+---
+
+## MCP 使用指南（外部 Agent 接入与操控）
+
+Image Select 内置标准 **Model Context Protocol (`stdio` JSON-RPC 2.0，协议版本 `2024-11-05`)** 服务端，无需额外安装 Node/Python 桥接脚本，主程序本身加上 `--mcp` 参数即可作为 MCP Server 被任意兼容客户端调用。
+
+### 1. 在 MCP 客户端中配置接入
+
+将下面配置添加到 **Antigravity / Claude Code / Cursor / Claude Desktop** 等客户端的 MCP 配置文件中（按你的实际系统与安装方式三选一填写 `command` 路径）：
+
+**Windows 安装版（`.msi` 默认安装路径）：**
+
+```json
+{
+  "mcpServers": {
+    "image-select": {
+      "command": "C:\\Program Files\\Image Select\\image-select.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+**Windows 便携版（将路径替换为便携包解压后的实际位置）：**
+
+```json
+{
+  "mcpServers": {
+    "image-select": {
+      "command": "D:\\Tools\\ImageSelect_Portable\\image-select.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+**macOS（从源码或 `.dmg` 构建安装后的内部可执行文件）：**
+
+```json
+{
+  "mcpServers": {
+    "image-select": {
+      "command": "/Applications/Image Select.app/Contents/MacOS/image-select",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+> **提示**：也可以用环境变量 `IMAGE_SELECT_DATA_DIR` 指定独立的数据目录（存放 `library.json` 与桥接文件），方便自动化测试隔离。
+
+---
+
+### 2. 两种工作模式：无头后台 vs 桌面端实时联动
+
+| 模式 | 触发条件 | 工作方式与特点 |
+| :--- | :--- | :--- |
+| **无头后台模式（Headless）** | 仅 Agent 启动 `--mcp`，桌面端窗口**未运行** | **不弹出任何窗口**，直接在后台扫描目录、分析锐度、生成预览图、搜索与写入 `.image_select.db` + `.xmp`。 |
+| **桌面端联动模式（Live UI Bridge）** | 你手动**打开了 Image Select 桌面窗口**，同时让 Agent 操作 | 桌面端启动时自动监听 `127.0.0.1:<随机端口>` 并写入带随机 Bearer Token 的 `mcp_bridge.json`；`open_folder` / `open_project` / `set_ui_view` / `search_media(apply_to_ui: true)` / `update_media_cull` / `undo_last_ui_action` 会**实时刷新桌面画面，并压入桌面端 `Ctrl+Z` 撤销栈**。 |
+
+---
+
+### 3. 可调用的 14 个 MCP 工具一览
+
+| 工具名 | 作用与核心参数 |
+| :--- | :--- |
+| `get_app_state` | 检测桌面端控制桥是否在线，并读取当前打开的目录/项目、`view_mode`、当前选中素材与筛选条件 |
+| `list_library` | 列出已保存的多文件夹项目、历史文件夹及非涉密 AI 就绪状态（**自动剥离 `ai_config.api_key`**） |
+| `open_folder` | 在桌面端打开指定目录 `dir_path`（可选 `recursive`、`focus_file`）；桌面未开时自动转为无头扫描 |
+| `open_project` | 按 `project_id` 或项目 `name` 打开多文件夹项目；桌面未开时转为无头合并扫描 |
+| `scan_media` | 分页列出目录下素材（含成对 `JPG+RAW` 与视频），支持按 `status` / `media_type` / `tag` 过滤与 `offset`/`limit` 分页 |
+| `search_media` | 基于 SQLite FTS5 搜索文件名、标签与自然语言描述；传入 `apply_to_ui: true` 可同步在桌面端过滤显示 |
+| `set_ui_view` | 遥控运行中的桌面窗口：切换 `grid` / `single` / `compare` 视图、聚焦 `active_id`、批量选中 `selected_ids`、设置筛选或开关合焦辅助 (`focus_assist`) / 过曝斑马纹 (`exposure_clipping`) |
+| `get_media_details` | 读取详细 EXIF（机身/镜头/焦距/光圈/快门/ISO/分辨率）、64-bin RGB 直方图统计、对焦点框及视频分辨率/时长 |
+| `get_media_preview` | **多模态直接看图/看视频**：将照片或视频（均匀抽取 `frame_count: 2~8` 帧关键画面）缩放编码为 JPEG Base64 MCP 图像块返回，支持直接视觉识别，不依赖软件内置 AI Key |
+| `analyze_sharpness` | 对候选照片批量计算局部微反差锐度得分与对焦热点区域，按从清晰到模糊排序 |
+| `update_media_cull` | 修改素材 `status`（`keep`/`reject`/`pending`）、`rating`（`0~5`）、`color_label`（红/黄/绿/蓝/紫）、`tags` / `add_tags` / `remove_tags` 与 `description`，自动写库并按 `sync_xmp` 同步 `.xmp`（桌面在线时走撤销栈） |
+| `import_tag_scope` | 解析本地 `.docx` / `.txt` / `.md` / `.csv` 词库文档作为规范化打标范围参考 |
+| `extract_kept_files` | 将已保留素材（或指定 `item_ids`）按成对策略（`both`/`jpg_only`/`raw_only`）和目录结构（`flat`/`by_type`/`by_tag`/`preserve_rel`）复制或移动至 `target_dir`；**支持 `dry_run: true` 先预览数量** |
+| `undo_last_ui_action` | 在桌面端打开时触发撤销或重做（`direction`: `undo` / `redo`） |
+
+---
+
+### 4. 常见对话用法示例
+
+接好 MCP 后，您可以直接对 AI Agent 这样下达指令：
+
+- **全自动无头初筛（不开窗口）**：
+  > 「调用 `image-select` 扫描 `D:\Photos\2026-活动`，先按 `analyze_sharpness` 对每组连拍算锐度，并用 `get_media_preview` 查看候选照片画面；把清晰的标为 `keep` + 5 星 + 标签 `清晰人像`，模糊或闭眼的标为 `reject` 并同步 `.xmp`。」
+- **桌面端边看边控（打开软件窗口时）**：
+  > 「把 Image Select 桌面窗口切换到 `D:\Photos\旅拍`，只筛选 5 星保留项并切到 `compare` 并排对比模式；如果刚才那批打标有误，帮我撤销上一步。」
+- **多模态视频审片与安全导出**：
+  > 「帮我看下这个文件夹里所有视频的关键帧预览（抽 6 帧），挑出构图稳定的标为保留并打上场景标签，然后先用 `dry_run` 预演统计要导出到 `D:\Selected` 的 `JPG+RAW` 文件数，我确认后再实际复制导出。」
+
+> **安全边界**：出于防误删保护，MCP **刻意不提供**移入系统回收站或删除原文件的工具；Agent 最多将素材标记为 `reject`，不会静默删除硬盘中的原始照片或视频。
 
 ---
 
