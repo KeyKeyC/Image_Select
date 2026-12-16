@@ -1195,6 +1195,10 @@ async fn dispatch_tool(name: &str, args: Value) -> Result<Vec<Value>, String> {
                             focal_length: item.focal_length.clone(),
                             date_taken: item.date_taken.clone(),
                             modified_ms: item.modified_ms,
+                            exif_checked: false,
+                            rotation: item.rotation,
+                            flip_h: item.flip_h,
+                            flip_v: item.flip_v,
                         },
                     });
                 }

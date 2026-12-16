@@ -10,17 +10,18 @@ mod video_ai;
 mod xmp;
 
 use image::imageops::FilterType;
+use image::{ColorType, ImageEncoder};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::fs;
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::async_runtime::spawn_blocking;
 use tauri::Emitter;
 use tokio::sync::Semaphore;
@@ -33,12 +34,42 @@ pub(crate) const RAW_EXTS: &[&str] = &[
 pub(crate) const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "mts"];
 
 static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static VIDEO_PREVIEW_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static EXTRACT_CANCELLED: AtomicBool = AtomicBool::new(false);
+static HIGH_PRIO_DECODES: AtomicUsize = AtomicUsize::new(0);
+static PREWARM_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+static PATH_CACHE_KEY_MEMO: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn decode_semaphore() -> Arc<Semaphore> {
     DECODE_SEMAPHORE
-        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .get_or_init(|| {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(4, 8))
+                .unwrap_or(4);
+            Arc::new(Semaphore::new(workers))
+        })
         .clone()
+}
+
+fn video_preview_semaphore() -> Arc<Semaphore> {
+    VIDEO_PREVIEW_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+}
+
+struct ActiveCountGuard(&'static AtomicUsize);
+
+impl ActiveCountGuard {
+    fn enter(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +93,12 @@ pub struct MediaItem {
     pub date_taken: Option<String>,
     pub file_size: u64,
     pub modified_ms: u64,
+    #[serde(default)]
+    pub rotation: u16,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,22 +149,98 @@ pub struct ExtractResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanProgress {
+    pub session_id: u64,
+    pub scanned_files: usize,
+    pub dir_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrewarmItem {
+    pub id: String,
+    pub root_dir: String,
+    pub media_type: String,
+    pub jpg_path: Option<String>,
+    pub raw_path: Option<String>,
+    pub video_path: Option<String>,
+    #[serde(default)]
+    pub needs_exif: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrewarmProgressPayload {
+    pub session_id: u64,
+    pub loaded: usize,
+    pub total: usize,
+    pub done: bool,
+    pub thumb_entries: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VideoPreviewBatchPayload {
+    pub session_id: u64,
+    pub entries: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExifPatchPayload {
+    pub id: String,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub focal_length: Option<String>,
+    pub date_taken: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExifBatchPayload {
+    pub session_id: u64,
+    pub patches: Vec<ExifPatchPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubdirEntry {
+    pub path: String,
+    pub rel_path: String,
+    pub name: String,
+    pub depth: usize,
+    pub direct_count: usize,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelocateInspectResult {
+    pub exists: bool,
+    pub has_db: bool,
+    pub media_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelocateFolderResult {
+    pub old_path: String,
+    pub new_path: String,
+    pub migrated_db_rows: usize,
+    pub updated_library: library::LibraryStore,
+}
+
 pub(crate) fn is_ext_in(ext: &str, list: &[&str]) -> bool {
     list.iter().any(|&e| e.eq_ignore_ascii_case(ext))
 }
 
+fn meta_size_mtime(meta: &fs::Metadata) -> (u64, u64) {
+    let size = meta.len();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    (size, modified)
+}
+
 fn file_meta(path: &Path) -> (u64, u64) {
     match fs::metadata(path) {
-        Ok(meta) => {
-            let size = meta.len();
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            (size, modified)
-        }
+        Ok(meta) => meta_size_mtime(&meta),
         Err(_) => (0, 0),
     }
 }
@@ -138,9 +251,35 @@ fn hash_key(text: &str) -> String {
     format!("{:x}", hasher.finish())
 }
 
+fn path_cache_memo() -> &'static Mutex<HashMap<String, String>> {
+    PATH_CACHE_KEY_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_path_cache_key(path: &str, size: u64, modified_ms: u64) {
+    let key = hash_key(&format!("{}|{}|{}", path, size, modified_ms));
+    if let Ok(mut guard) = path_cache_memo().lock() {
+        if guard.len() > 25_000 {
+            guard.clear();
+        }
+        guard.insert(path.to_string(), key);
+    }
+}
+
 fn cache_key_for_file(path: &str) -> String {
+    if let Ok(guard) = path_cache_memo().lock() {
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
+    }
     let (size, modified_ms) = file_meta(Path::new(path));
-    hash_key(&format!("{}|{}|{}", path, size, modified_ms))
+    let key = hash_key(&format!("{}|{}|{}", path, size, modified_ms));
+    if let Ok(mut guard) = path_cache_memo().lock() {
+        if guard.len() > 25_000 {
+            guard.clear();
+        }
+        guard.insert(path.to_string(), key.clone());
+    }
+    key
 }
 
 #[tauri::command]
@@ -171,17 +310,289 @@ async fn resolve_drop_path(path: String) -> Result<DropTarget, String> {
     .map_err(|e| format!("解析拖放路径异常: {}", e))?
 }
 
-pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Result<Vec<MediaItem>, String> {
+fn natural_cmp_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let al = a.to_lowercase();
+    let bl = b.to_lowercase();
+    let ac: Vec<char> = al.chars().collect();
+    let bc: Vec<char> = bl.chars().collect();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < ac.len() && ib < bc.len() {
+        if ac[ia].is_ascii_digit() && bc[ib].is_ascii_digit() {
+            let sa = ia;
+            while ia < ac.len() && ac[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bc.len() && bc[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let na = &ac[sa..ia];
+            let nb = &bc[sb..ib];
+            let za = na.iter().position(|&c| c != '0').unwrap_or(na.len());
+            let zb = nb.iter().position(|&c| c != '0').unwrap_or(nb.len());
+            let ta = &na[za..];
+            let tb = &nb[zb..];
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            // Tie-break on leading zero count so equal values remain deterministic
+            let zord = za.cmp(&zb);
+            if zord != std::cmp::Ordering::Equal {
+                return zord;
+            }
+        } else {
+            let ord = ac[ia].cmp(&bc[ib]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+    ac.len().cmp(&bc.len())
+}
+
+fn is_ignored_subdir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+        || name.eq_ignore_ascii_case("System Volume Information")
+        || name.eq_ignore_ascii_case("@eaDir")
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("__MACOSX")
+}
+
+fn is_unreviewed_meta(
+    status: &str,
+    rating: u8,
+    color_label: &str,
+    tags: &[String],
+    description: &str,
+) -> bool {
+    status == "pending"
+        && rating == 0
+        && color_label.is_empty()
+        && tags.is_empty()
+        && description.trim().is_empty()
+}
+
+fn norm_slash_key(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    if cfg!(target_os = "windows") {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_path_equal_or_inside(child: &str, parent: &str) -> bool {
+    let c = norm_slash_key(child);
+    let p = norm_slash_key(parent);
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    c == p || c.starts_with(&format!("{}/", p))
+}
+
+pub(crate) fn list_media_subdirectories_sync(dir_path: &str) -> Result<Vec<SubdirEntry>, String> {
     let root = Path::new(dir_path);
     if !root.exists() || !root.is_dir() {
         return Err(format!("所选路径不是有效文件夹: {}", dir_path));
     }
 
+    let mut direct_images: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut direct_videos: HashMap<PathBuf, usize> = HashMap::new();
+
+    let walker = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|e| {
+            !(e.file_type().is_dir()
+                && e.file_name()
+                    .to_str()
+                    .map(is_ignored_subdir_name)
+                    .unwrap_or(false))
+        });
+
+    for entry in walker.filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        if parent == root {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) else {
+            continue;
+        };
+        if is_ext_in(&ext, IMAGE_EXTS) || is_ext_in(&ext, RAW_EXTS) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                direct_images
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(stem.to_lowercase());
+            }
+        } else if is_ext_in(&ext, VIDEO_EXTS) {
+            *direct_videos.entry(parent.to_path_buf()).or_insert(0) += 1;
+        }
+    }
+
+    let mut direct_counts: HashMap<PathBuf, usize> = HashMap::new();
+    for (dir, stems) in direct_images {
+        *direct_counts.entry(dir).or_insert(0) += stems.len();
+    }
+    for (dir, vcount) in direct_videos {
+        *direct_counts.entry(dir).or_insert(0) += vcount;
+    }
+
+    let mut total_counts: HashMap<PathBuf, usize> = HashMap::new();
+    for (dir, &count) in &direct_counts {
+        if count == 0 {
+            continue;
+        }
+        let mut cur: &Path = dir.as_path();
+        while cur != root {
+            *total_counts.entry(cur.to_path_buf()).or_insert(0) += count;
+            match cur.parent() {
+                Some(p) if cur.starts_with(root) => cur = p,
+                _ => break,
+            }
+        }
+    }
+
+    let mut out: Vec<SubdirEntry> = Vec::with_capacity(total_counts.len());
+    for (dir, total_count) in total_counts {
+        if total_count == 0 {
+            continue;
+        }
+        let Ok(rel) = dir.strip_prefix(root) else {
+            continue;
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let name = parts.last().cloned().unwrap_or_default();
+        let rel_path = parts.join("/");
+        let direct_count = direct_counts.get(&dir).copied().unwrap_or(0);
+        out.push(SubdirEntry {
+            path: dir.to_string_lossy().to_string(),
+            rel_path,
+            name,
+            depth: parts.len(),
+            direct_count,
+            total_count,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        let mut ai = a.rel_path.split('/');
+        let mut bi = b.rel_path.split('/');
+        loop {
+            match (ai.next(), bi.next()) {
+                (Some(ap), Some(bp)) => {
+                    let ord = natural_cmp_str(ap, bp);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+                (None, None) => return std::cmp::Ordering::Equal,
+            }
+        }
+    });
+
+    Ok(out)
+}
+
+#[tauri::command]
+async fn list_subdirectories_batch(
+    paths: Vec<String>,
+) -> Result<HashMap<String, Vec<SubdirEntry>>, String> {
+    spawn_blocking(move || {
+        let mut cache: HashMap<String, Vec<SubdirEntry>> = HashMap::new();
+        let mut out: HashMap<String, Vec<SubdirEntry>> = HashMap::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = norm_slash_key(trimmed);
+            let list = if let Some(cached) = cache.get(&key) {
+                cached.clone()
+            } else {
+                let res = list_media_subdirectories_sync(trimmed).unwrap_or_default();
+                cache.insert(key, res.clone());
+                res
+            };
+            out.insert(raw, list);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("扫描子目录异常: {}", e))?
+}
+
+pub(crate) fn scan_single_directory_internal(
+    dir_path: &str,
+    recursive: bool,
+    defer_exif: bool,
+    app: Option<&tauri::AppHandle>,
+    session_id: u64,
+) -> Result<Vec<MediaItem>, String> {
+    let root = Path::new(dir_path);
+    if !root.exists() || !root.is_dir() {
+        return Err(format!("所选路径不是有效文件夹: {}", dir_path));
+    }
+
+    // Automatic fallback if user directly opened or dropped a moved folder
+    let _ = db::migrate_root_path(root, None);
     let saved_map = db::load_saved_map(root).unwrap_or_default();
 
-    let mut image_groups: std::collections::HashMap<(String, String), MediaItem> =
-        std::collections::HashMap::new();
+    // Inherit review/EXIF records from ancestor DBs (up to 4 levels) when opening a child subfolder directly
+    let mut ancestor_saved: HashMap<String, db::SavedItemMeta> = HashMap::new();
+    let mut cur_anc = root.parent();
+    for _ in 0..4 {
+        let Some(anc) = cur_anc else { break };
+        if anc.join(".image_select.db").is_file() {
+            if let Ok(anc_map) = db::load_saved_map(anc) {
+                for (id, meta) in anc_map {
+                    if is_path_equal_or_inside(&meta.dir_path, dir_path) {
+                        ancestor_saved.entry(id).or_insert(meta);
+                    }
+                }
+            }
+        }
+        cur_anc = anc.parent();
+    }
+
+    let mut image_groups: HashMap<(String, String), MediaItem> = HashMap::new();
     let mut videos: Vec<MediaItem> = Vec::new();
+    let mut xmp_files: HashSet<String> = HashSet::new();
+    let mut child_db_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_child_db_dirs: HashSet<PathBuf> = HashSet::new();
+
+    let dir_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(dir_path)
+        .to_string();
+    let mut scanned_media_files = 0usize;
 
     let walker = if recursive {
         WalkDir::new(root)
@@ -198,6 +609,14 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
             Some(n) => n,
             None => continue,
         };
+        if recursive && file_name == ".image_select.db" {
+            if let Some(parent) = path.parent() {
+                if parent != root && seen_child_db_dirs.insert(parent.to_path_buf()) {
+                    child_db_dirs.push(parent.to_path_buf());
+                }
+            }
+            continue;
+        }
         if file_name.starts_with('.') {
             continue;
         }
@@ -206,6 +625,18 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
             Some(e) => e.to_lowercase(),
             None => continue,
         };
+
+        if ext == "xmp" {
+            xmp_files.insert(norm_dedup_key(&path.to_string_lossy()));
+            continue;
+        }
+
+        let is_img = is_ext_in(&ext, IMAGE_EXTS);
+        let is_raw = !is_img && is_ext_in(&ext, RAW_EXTS);
+        let is_vid = !is_img && !is_raw && is_ext_in(&ext, VIDEO_EXTS);
+        if !is_img && !is_raw && !is_vid {
+            continue;
+        }
 
         let parent = path
             .parent()
@@ -216,9 +647,27 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
             None => continue,
         };
         let path_str = path.to_string_lossy().to_string();
-        let (size, modified_ms) = file_meta(path);
+        let (size, modified_ms) = entry
+            .metadata()
+            .map(|m| meta_size_mtime(&m))
+            .unwrap_or_else(|_| file_meta(path));
+        record_path_cache_key(&path_str, size, modified_ms);
 
-        if is_ext_in(&ext, IMAGE_EXTS) || is_ext_in(&ext, RAW_EXTS) {
+        scanned_media_files += 1;
+        if let Some(app_h) = app {
+            if scanned_media_files % 64 == 0 {
+                let _ = app_h.emit(
+                    "scan-progress",
+                    ScanProgress {
+                        session_id,
+                        scanned_files: scanned_media_files,
+                        dir_name: dir_name.clone(),
+                    },
+                );
+            }
+        }
+
+        if is_img || is_raw {
             let key = (parent.clone(), stem.to_lowercase());
             let id = format!("{}|{}", parent, stem.to_lowercase());
             let saved = saved_map.get(&id);
@@ -245,9 +694,12 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
                 date_taken: saved.and_then(|s| s.date_taken.clone()),
                 file_size: 0,
                 modified_ms,
+                rotation: saved.map(|s| s.rotation).unwrap_or(0),
+                flip_h: saved.map(|s| s.flip_h).unwrap_or(false),
+                flip_v: saved.map(|s| s.flip_v).unwrap_or(false),
             });
 
-            if is_ext_in(&ext, IMAGE_EXTS) {
+            if is_img {
                 item.jpg_path = Some(path_str);
             } else {
                 item.raw_path = Some(path_str);
@@ -256,9 +708,20 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
             if modified_ms > item.modified_ms {
                 item.modified_ms = modified_ms;
             }
-        } else if is_ext_in(&ext, VIDEO_EXTS) {
+        } else if is_vid {
             let id = format!("{}|{}|{}", parent, stem.to_lowercase(), ext);
             let saved = saved_map.get(&id);
+            let mut cam = saved.and_then(|s| s.camera.clone());
+            let mut dt = saved.and_then(|s| s.date_taken.clone());
+            if !defer_exif && (cam.is_none() || dt.is_none()) {
+                let vmeta = video_ai::read_video_metadata_fast(&path);
+                if cam.is_none() {
+                    cam = vmeta.camera;
+                }
+                if dt.is_none() {
+                    dt = vmeta.date_taken;
+                }
+            }
             videos.push(MediaItem {
                 id,
                 root_dir: dir_path.to_string(),
@@ -275,48 +738,225 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
                 color_label: saved.map(|s| s.color_label.clone()).unwrap_or_default(),
                 tags: saved.map(|s| s.tags.clone()).unwrap_or_default(),
                 description: saved.map(|s| s.description.clone()).unwrap_or_default(),
-                camera: saved.and_then(|s| s.camera.clone()),
+                camera: cam,
                 lens: saved.and_then(|s| s.lens.clone()),
                 focal_length: saved.and_then(|s| s.focal_length.clone()),
-                date_taken: saved.and_then(|s| s.date_taken.clone()),
+                date_taken: dt,
                 file_size: size,
                 modified_ms,
+                rotation: saved.map(|s| s.rotation).unwrap_or(0),
+                flip_h: saved.map(|s| s.flip_h).unwrap_or(false),
+                flip_v: saved.map(|s| s.flip_v).unwrap_or(false),
             });
+        }
+    }
+
+    if let Some(app_h) = app {
+        if scanned_media_files > 0 {
+            let _ = app_h.emit(
+                "scan-progress",
+                ScanProgress {
+                    session_id,
+                    scanned_files: scanned_media_files,
+                    dir_name,
+                },
+            );
         }
     }
 
     let mut items: Vec<MediaItem> = image_groups.into_values().collect();
     items.extend(videos);
 
-    // Import metadata from existing XMP sidecars when DB has no record yet
-    for item in &mut items {
-        if item.status == "pending"
-            && item.rating == 0
-            && item.color_label.is_empty()
-            && item.tags.is_empty()
-            && item.description.is_empty()
-        {
-            if let Some(xmp_path) = xmp::xmp_path_for(
-                item.jpg_path.as_deref(),
-                item.raw_path.as_deref(),
-                item.video_path.as_deref(),
-            ) {
-                if xmp_path.exists() {
-                    if let Some(xmp_data) = xmp::read_xmp(&xmp_path) {
-                        if let Some(s) = xmp_data.status {
-                            item.status = s;
+    // Inherit review states / EXIF from child DBs (when opening parent recursively) and ancestor DBs (when opening child directly)
+    let mut fallback_meta_map: HashMap<String, db::SavedItemMeta> = HashMap::new();
+    let mut fallback_meta_lower: HashMap<String, db::SavedItemMeta> = HashMap::new();
+    if !child_db_dirs.is_empty() {
+        for cdir in &child_db_dirs {
+            if let Ok(cmap) = db::load_saved_map(cdir) {
+                for (id, meta) in cmap {
+                    let meta_reviewed = !is_unreviewed_meta(
+                        &meta.status,
+                        meta.rating,
+                        &meta.color_label,
+                        &meta.tags,
+                        &meta.description,
+                    );
+                    if cfg!(target_os = "windows") {
+                        let lid = id.to_lowercase();
+                        match fallback_meta_lower.get_mut(&lid) {
+                            Some(existing) => {
+                                if is_unreviewed_meta(
+                                    &existing.status,
+                                    existing.rating,
+                                    &existing.color_label,
+                                    &existing.tags,
+                                    &existing.description,
+                                ) && meta_reviewed
+                                {
+                                    *existing = meta.clone();
+                                }
+                            }
+                            None => {
+                                fallback_meta_lower.insert(lid, meta.clone());
+                            }
                         }
-                        if let Some(r) = xmp_data.rating {
-                            item.rating = r;
+                    }
+                    match fallback_meta_map.get_mut(&id) {
+                        Some(existing) => {
+                            if is_unreviewed_meta(
+                                &existing.status,
+                                existing.rating,
+                                &existing.color_label,
+                                &existing.tags,
+                                &existing.description,
+                            ) && meta_reviewed
+                            {
+                                *existing = meta;
+                            }
                         }
-                        if let Some(c) = xmp_data.color_label {
-                            item.color_label = c;
+                        None => {
+                            fallback_meta_map.insert(id, meta);
                         }
-                        if !xmp_data.tags.is_empty() {
-                            item.tags = xmp_data.tags;
-                        }
-                        if let Some(d) = xmp_data.description {
-                            item.description = d;
+                    }
+                }
+            }
+        }
+    }
+    for (id, meta) in ancestor_saved {
+        let meta_reviewed = !is_unreviewed_meta(
+            &meta.status,
+            meta.rating,
+            &meta.color_label,
+            &meta.tags,
+            &meta.description,
+        );
+        if cfg!(target_os = "windows") {
+            let lid = id.to_lowercase();
+            match fallback_meta_lower.get_mut(&lid) {
+                Some(existing) => {
+                    if is_unreviewed_meta(
+                        &existing.status,
+                        existing.rating,
+                        &existing.color_label,
+                        &existing.tags,
+                        &existing.description,
+                    ) && meta_reviewed
+                    {
+                        *existing = meta.clone();
+                    }
+                }
+                None => {
+                    fallback_meta_lower.insert(lid, meta.clone());
+                }
+            }
+        }
+        match fallback_meta_map.get_mut(&id) {
+            Some(existing) => {
+                if is_unreviewed_meta(
+                    &existing.status,
+                    existing.rating,
+                    &existing.color_label,
+                    &existing.tags,
+                    &existing.description,
+                ) && meta_reviewed
+                {
+                    *existing = meta;
+                }
+            }
+            None => {
+                fallback_meta_map.insert(id, meta);
+            }
+        }
+    }
+
+    let mut inherited_exif_ids: HashSet<String> = HashSet::new();
+    if !fallback_meta_map.is_empty() {
+        for item in &mut items {
+            let fb = fallback_meta_map.get(&item.id).or_else(|| {
+                if cfg!(target_os = "windows") {
+                    fallback_meta_lower.get(&item.id.to_lowercase())
+                } else {
+                    None
+                }
+            });
+            if let Some(m) = fb {
+                if is_unreviewed_meta(
+                    &item.status,
+                    item.rating,
+                    &item.color_label,
+                    &item.tags,
+                    &item.description,
+                ) && !is_unreviewed_meta(
+                    &m.status,
+                    m.rating,
+                    &m.color_label,
+                    &m.tags,
+                    &m.description,
+                ) {
+                    item.status = m.status.clone();
+                    item.rating = m.rating;
+                    item.color_label = m.color_label.clone();
+                    item.tags = m.tags.clone();
+                    item.description = m.description.clone();
+                }
+                if item.media_type == "image"
+                    && item.camera.is_none()
+                    && item.lens.is_none()
+                    && item.focal_length.is_none()
+                    && item.date_taken.is_none()
+                    && m.modified_ms == item.modified_ms
+                    && m.exif_checked
+                {
+                    item.camera = m.camera.clone();
+                    item.lens = m.lens.clone();
+                    item.focal_length = m.focal_length.clone();
+                    item.date_taken = m.date_taken.clone();
+                    inherited_exif_ids.insert(item.id.clone());
+                }
+                if item.rotation == 0
+                    && !item.flip_h
+                    && !item.flip_v
+                    && (m.rotation != 0 || m.flip_h || m.flip_v)
+                {
+                    item.rotation = m.rotation;
+                    item.flip_h = m.flip_h;
+                    item.flip_v = m.flip_v;
+                }
+            }
+        }
+    }
+
+    // Import metadata from existing XMP sidecars when DB has no record yet (zero stat syscalls via collected xmp_files set)
+    if !xmp_files.is_empty() {
+        for item in &mut items {
+            if item.status == "pending"
+                && item.rating == 0
+                && item.color_label.is_empty()
+                && item.tags.is_empty()
+                && item.description.is_empty()
+            {
+                if let Some(xmp_path) = xmp::xmp_path_for(
+                    item.jpg_path.as_deref(),
+                    item.raw_path.as_deref(),
+                    item.video_path.as_deref(),
+                ) {
+                    if xmp_files.contains(&norm_dedup_key(&xmp_path.to_string_lossy())) {
+                        if let Some(xmp_data) = xmp::read_xmp(&xmp_path) {
+                            if let Some(s) = xmp_data.status {
+                                item.status = s;
+                            }
+                            if let Some(r) = xmp_data.rating {
+                                item.rating = r;
+                            }
+                            if let Some(c) = xmp_data.color_label {
+                                item.color_label = c;
+                            }
+                            if !xmp_data.tags.is_empty() {
+                                item.tags = xmp_data.tags;
+                            }
+                            if let Some(d) = xmp_data.description {
+                                item.description = d;
+                            }
                         }
                     }
                 }
@@ -324,27 +964,60 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
         }
     }
 
-    // Fast EXIF header indexing for sidebar camera/lens/focal/date filtering (cached in DB)
-    for item in &mut items {
+    let mut exif_checked_ids: HashSet<String> = HashSet::new();
+    let mut uncached_targets: Vec<(usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
         if item.media_type != "image" {
             continue;
         }
         let saved = saved_map.get(&item.id);
         let has_cached_exif = saved.map_or(false, |s| {
             s.modified_ms == item.modified_ms
-                && (s.camera.is_some()
+                && (s.exif_checked
+                    || s.camera.is_some()
                     || s.lens.is_some()
                     || s.focal_length.is_some()
                     || s.date_taken.is_some())
         });
-        if !has_cached_exif {
+        if has_cached_exif || inherited_exif_ids.contains(&item.id) {
+            exif_checked_ids.insert(item.id.clone());
+        } else if !defer_exif {
             if let Some(src_path) = item.jpg_path.as_deref().or(item.raw_path.as_deref()) {
-                let info = media::read_exif_header_fast(src_path);
-                item.camera = info.camera.or(item.camera.take());
-                item.lens = info.lens.or(item.lens.take());
-                item.focal_length = info.focal_length.or(item.focal_length.take());
-                item.date_taken = info.date_taken.or(item.date_taken.take());
+                uncached_targets.push((idx, src_path.to_string()));
             }
+        }
+    }
+
+    if !defer_exif && !uncached_targets.is_empty() {
+        let worker_count = 4usize.min(uncached_targets.len()).max(1);
+        let chunk_size = (uncached_targets.len() + worker_count - 1) / worker_count;
+        let parsed: Vec<(usize, media::ExifInfo)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = uncached_targets
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(idx, p)| (*idx, media::read_exif_header_fast(p)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(uncached_targets.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        });
+        for (idx, info) in parsed {
+            let item = &mut items[idx];
+            item.camera = info.camera.or(item.camera.take());
+            item.lens = info.lens.or(item.lens.take());
+            item.focal_length = info.focal_length.or(item.focal_length.take());
+            item.date_taken = info.date_taken.or(item.date_taken.take());
+            exif_checked_ids.insert(item.id.clone());
         }
     }
 
@@ -375,11 +1048,19 @@ pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Res
             focal_length: i.focal_length.clone(),
             date_taken: i.date_taken.clone(),
             modified_ms: i.modified_ms,
+            exif_checked: exif_checked_ids.contains(&i.id),
+            rotation: i.rotation,
+            flip_h: i.flip_h,
+            flip_v: i.flip_v,
         })
         .collect();
     let _ = db::sync_scanned_items(root, &db_rows, &saved_map, recursive);
 
     Ok(items)
+}
+
+pub(crate) fn scan_single_directory_sync(dir_path: &str, recursive: bool) -> Result<Vec<MediaItem>, String> {
+    scan_single_directory_internal(dir_path, recursive, false, None, 0)
 }
 
 fn norm_dedup_key(raw: &str) -> String {
@@ -391,9 +1072,15 @@ fn norm_dedup_key(raw: &str) -> String {
     }
 }
 
-pub(crate) fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaItem>, String> {
-    let mut seen_dirs = std::collections::HashSet::new();
-    let mut seen_ids = std::collections::HashSet::new();
+pub(crate) fn scan_folders_internal(
+    dir_paths: &[String],
+    recursive: bool,
+    defer_exif: bool,
+    app: Option<&tauri::AppHandle>,
+    session_id: u64,
+) -> Result<Vec<MediaItem>, String> {
+    let mut seen_dirs = HashSet::new();
+    let mut seen_ids = HashSet::new();
     let mut merged = Vec::new();
 
     for raw_dir in dir_paths {
@@ -405,7 +1092,7 @@ pub(crate) fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result
         if !seen_dirs.insert(norm) {
             continue;
         }
-        let items = scan_single_directory_sync(trimmed, recursive)?;
+        let items = scan_single_directory_internal(trimmed, recursive, defer_exif, app, session_id)?;
         for item in items {
             let id_key = if cfg!(target_os = "windows") {
                 item.id.to_lowercase()
@@ -427,6 +1114,10 @@ pub(crate) fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result
     Ok(merged)
 }
 
+pub(crate) fn scan_folders_sync(dir_paths: &[String], recursive: bool) -> Result<Vec<MediaItem>, String> {
+    scan_folders_internal(dir_paths, recursive, false, None, 0)
+}
+
 #[tauri::command]
 async fn scan_directory(dir_path: String, recursive: bool) -> Result<Vec<MediaItem>, String> {
     spawn_blocking(move || scan_single_directory_sync(&dir_path, recursive))
@@ -435,8 +1126,14 @@ async fn scan_directory(dir_path: String, recursive: bool) -> Result<Vec<MediaIt
 }
 
 #[tauri::command]
-async fn scan_folders(dir_paths: Vec<String>, recursive: bool) -> Result<Vec<MediaItem>, String> {
-    spawn_blocking(move || scan_folders_sync(&dir_paths, recursive))
+async fn scan_folders(
+    app: tauri::AppHandle,
+    dir_paths: Vec<String>,
+    recursive: bool,
+    session_id: Option<u64>,
+) -> Result<Vec<MediaItem>, String> {
+    let sid = session_id.unwrap_or(0);
+    spawn_blocking(move || scan_folders_internal(&dir_paths, recursive, true, Some(&app), sid))
         .await
         .map_err(|e| format!("扫描任务异常: {}", e))?
 }
@@ -578,17 +1275,53 @@ async fn get_raw_preview(raw_path: String) -> Result<String, String> {
         .map_err(|e| format!("RAW 预览任务异常: {}", e))?
 }
 
+fn thumb_cache_file(thumb_dir: &Path, path: &str, is_raw: bool) -> PathBuf {
+    let key = cache_key_for_file(path);
+    if is_raw {
+        thumb_dir.join(format!("v3_raw_{}.jpg", key))
+    } else {
+        thumb_dir.join(format!("v2_{}.jpg", key))
+    }
+}
+
+fn resolve_raw_orientation(raw_path: &str, jpeg_slice: &[u8]) -> u32 {
+    if let Some(orient) = media::read_exif_orientation_from_bytes(jpeg_slice) {
+        if (2..=8).contains(&orient) {
+            return orient;
+        }
+    }
+    media::read_exif_orientation_from_path(Path::new(raw_path))
+        .filter(|o| (2..=8).contains(o))
+        .unwrap_or(1)
+}
+
 pub(crate) fn ensure_raw_preview_sync(raw_path: &str) -> Result<String, String> {
     let cache_dir = std::env::temp_dir().join("image_select_cache").join("previews");
     fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
 
-    let cache_file = cache_dir.join(format!("{}.jpg", cache_key_for_file(raw_path)));
+    let cache_file = cache_dir.join(format!("v2_{}.jpg", cache_key_for_file(raw_path)));
     if cache_file.exists() {
         return Ok(cache_file.to_string_lossy().to_string());
     }
 
     let bytes = fs::read(raw_path).map_err(|e| format!("读取 RAW 失败: {}", e))?;
     if let Some(jpeg_slice) = extract_largest_embedded_jpeg(&bytes) {
+        let orient = resolve_raw_orientation(raw_path, jpeg_slice);
+        if (2..=8).contains(&orient) {
+            if let Ok(decoded) = image::load_from_memory(jpeg_slice) {
+                let oriented = media::apply_orientation_code(decoded, orient);
+                let rgb = oriented.to_rgb8();
+                let mut out = Vec::with_capacity(jpeg_slice.len().min(512 * 1024));
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+                if encoder
+                    .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                    .is_ok()
+                {
+                    fs::write(&cache_file, out).map_err(|e| format!("写入预览缓存失败: {}", e))?;
+                    return Ok(cache_file.to_string_lossy().to_string());
+                }
+            }
+        }
         fs::write(&cache_file, jpeg_slice).map_err(|e| format!("写入预览缓存失败: {}", e))?;
         return Ok(cache_file.to_string_lossy().to_string());
     }
@@ -603,14 +1336,21 @@ fn ensure_video_thumb_sync(path: &str, thumb_dir: &Path, thumb_file: &Path) -> R
         return Ok(thumb_file.to_string_lossy().to_string());
     }
     fs::create_dir_all(thumb_dir).map_err(|e| e.to_string())?;
-    if media::extract_shell_thumbnail(Path::new(path), thumb_file).is_ok() {
+    if media::extract_shell_thumbnail(Path::new(path), thumb_file).is_ok() && thumb_file.exists() {
         return Ok(thumb_file.to_string_lossy().to_string());
     }
-    let mut cmd = std::process::Command::new("ffmpeg");
+    if let Ok(jpg) = video_ai::extract_video_first_frame_jpeg(Path::new(path), 420) {
+        if fs::write(thumb_file, jpg).is_ok() && thumb_file.exists() {
+            return Ok(thumb_file.to_string_lossy().to_string());
+        }
+    }
+    let ffmpeg_bin = video_ai::find_tool_executable("ffmpeg")
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let mut cmd = std::process::Command::new(ffmpeg_bin);
     cmd.args([
         "-y",
         "-ss",
-        "00:00:01",
+        "00:00:00",
         "-i",
         path,
         "-vframes",
@@ -627,74 +1367,741 @@ fn ensure_video_thumb_sync(path: &str, thumb_dir: &Path, thumb_file: &Path) -> R
     Err("无法生成视频缩略图".to_string())
 }
 
+fn read_prefix_bytes(path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let cap = (max_bytes as usize).min(6 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap.min(512 * 1024));
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn ensure_thumbnail_sync(path: &str, is_raw: bool, is_video: bool) -> Result<String, String> {
+    let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
+    let thumb_file = thumb_cache_file(&thumb_dir, path, is_raw);
+    if thumb_file.exists() {
+        return Ok(thumb_file.to_string_lossy().to_string());
+    }
+    fs::create_dir_all(&thumb_dir).map_err(|e| e.to_string())?;
+
+    if is_video {
+        return ensure_video_thumb_sync(path, &thumb_dir, &thumb_file);
+    }
+
+    // Fast path: Windows Shell WIC / macOS sips subsampled decoder (~7x faster & honors EXIF orientation)
+    if !is_raw {
+        if media::extract_shell_thumbnail(Path::new(path), &thumb_file).is_ok() {
+            return Ok(thumb_file.to_string_lossy().to_string());
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() <= 180_000 {
+                return Ok(path.to_string());
+            }
+        }
+    }
+
+    let source_bytes = if is_raw {
+        // Fast header prefix read first (6MB) to avoid slurping full 40-80MB RAWs for embedded JPEGs
+        if let Some(med) = read_prefix_bytes(path, 6 * 1024 * 1024)
+            .and_then(|prefix| extract_medium_embedded_jpeg(&prefix).map(|s| s.to_vec()))
+        {
+            med
+        } else if media::extract_shell_thumbnail(Path::new(path), &thumb_file).is_ok()
+            && thumb_file.exists()
+        {
+            return Ok(thumb_file.to_string_lossy().to_string());
+        } else {
+            let raw_bytes = fs::read(path).map_err(|e| e.to_string())?;
+            if let Some(med) = extract_medium_embedded_jpeg(&raw_bytes) {
+                med.to_vec()
+            } else {
+                let preview_path = ensure_raw_preview_sync(path)?;
+                fs::read(&preview_path).map_err(|e| e.to_string())?
+            }
+        }
+    } else {
+        fs::read(path).map_err(|e| e.to_string())?
+    };
+
+    let decoded = image::load_from_memory(&source_bytes)
+        .map_err(|e| format!("解码图片失败: {}", e))?;
+    let oriented = if is_raw {
+        let orient = resolve_raw_orientation(path, &source_bytes);
+        media::apply_orientation_code(decoded, orient)
+    } else {
+        media::apply_exif_orientation(decoded, &source_bytes)
+    };
+
+    let thumb = if oriented.width() > 420 || oriented.height() > 420 {
+        oriented.resize(420, 420, FilterType::Triangle)
+    } else {
+        oriented
+    };
+
+    let mut out = Cursor::new(Vec::with_capacity(32_768));
+    thumb
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("编码缩略图失败: {}", e))?;
+
+    fs::write(&thumb_file, out.into_inner()).map_err(|e| format!("写入缩略图失败: {}", e))?;
+    Ok(thumb_file.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn get_thumbnail(path: String, is_raw: bool, is_video: bool) -> Result<String, String> {
     let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
-    let thumb_file = thumb_dir.join(format!("v2_{}.jpg", cache_key_for_file(&path)));
+    let thumb_file = thumb_cache_file(&thumb_dir, &path, is_raw);
     if thumb_file.exists() {
         return Ok(thumb_file.to_string_lossy().to_string());
     }
 
+    let _prio = ActiveCountGuard::enter(&HIGH_PRIO_DECODES);
     let _permit = decode_semaphore()
         .acquire_owned()
         .await
         .map_err(|e| e.to_string())?;
 
-    spawn_blocking(move || {
-        if thumb_file.exists() {
-            return Ok(thumb_file.to_string_lossy().to_string());
-        }
-        fs::create_dir_all(&thumb_dir).map_err(|e| e.to_string())?;
+    spawn_blocking(move || ensure_thumbnail_sync(&path, is_raw, is_video))
+        .await
+        .map_err(|e| format!("缩略图任务异常: {}", e))?
+}
 
-        if is_video {
-            return ensure_video_thumb_sync(&path, &thumb_dir, &thumb_file);
-        }
+fn video_hover_preview_cache_file(cache_dir: &Path, path: &str) -> PathBuf {
+    cache_dir.join(format!("v1_{}.mp4", cache_key_for_file(path)))
+}
 
-        // Fast path: Windows Shell WIC / macOS sips subsampled decoder (~7x faster & honors EXIF orientation)
-        if !is_raw {
-            if media::extract_shell_thumbnail(Path::new(&path), &thumb_file).is_ok() {
-                return Ok(thumb_file.to_string_lossy().to_string());
+fn ensure_video_hover_preview_sync(path: &str) -> Result<String, String> {
+    let cache_dir = std::env::temp_dir()
+        .join("image_select_cache")
+        .join("video_previews");
+    let preview_file = video_hover_preview_cache_file(&cache_dir, path);
+    if preview_file.is_file() {
+        return Ok(preview_file.to_string_lossy().to_string());
+    }
+    let out = video_ai::generate_hover_video_proxy(Path::new(path), &preview_file)?;
+    Ok(out.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn get_video_hover_preview(path: String) -> Result<String, String> {
+    let cache_dir = std::env::temp_dir()
+        .join("image_select_cache")
+        .join("video_previews");
+    let preview_file = video_hover_preview_cache_file(&cache_dir, &path);
+    if preview_file.is_file() {
+        return Ok(preview_file.to_string_lossy().to_string());
+    }
+
+    let _permit = video_preview_semaphore()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    spawn_blocking(move || ensure_video_hover_preview_sync(&path))
+        .await
+        .map_err(|e| format!("视频悬停预览生成异常: {}", e))?
+}
+
+fn collect_exif_batches(
+    pending: &mut Vec<(String, db::ExifCacheUpdate, ExifPatchPayload)>,
+) -> (HashMap<String, Vec<db::ExifCacheUpdate>>, Vec<ExifPatchPayload>) {
+    let mut by_root: HashMap<String, Vec<db::ExifCacheUpdate>> = HashMap::new();
+    let mut patches: Vec<ExifPatchPayload> = Vec::with_capacity(pending.len());
+    for (root, upd, patch) in pending.drain(..) {
+        by_root.entry(root).or_default().push(upd);
+        patches.push(patch);
+    }
+    (by_root, patches)
+}
+
+async fn flush_exif_updates_by_root_async(
+    app: &tauri::AppHandle,
+    session_id: u64,
+    pending: &mut Vec<(String, db::ExifCacheUpdate, ExifPatchPayload)>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let (by_root, patches) = collect_exif_batches(pending);
+    if !patches.is_empty() && PREWARM_SESSION_ID.load(Ordering::Relaxed) == session_id {
+        let _ = app.emit("exif-batch-ready", ExifBatchPayload { session_id, patches });
+    }
+    let _ = spawn_blocking(move || {
+        for (root, list) in by_root {
+            let _ = db::update_exif_cache(Path::new(&root), &list);
+        }
+    })
+    .await;
+}
+
+#[tauri::command]
+fn cancel_folder_prewarm() {
+    PREWARM_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn start_folder_prewarm(
+    app: tauri::AppHandle,
+    session_id: u64,
+    items: Vec<PrewarmItem>,
+) -> Result<(), String> {
+    PREWARM_SESSION_ID.store(session_id, Ordering::SeqCst);
+
+    tauri::async_runtime::spawn(async move {
+        let total = items.len();
+        if total == 0 {
+            if PREWARM_SESSION_ID.load(Ordering::Relaxed) == session_id {
+                let _ = app.emit(
+                    "prewarm-progress",
+                    PrewarmProgressPayload {
+                        session_id,
+                        loaded: 0,
+                        total: 0,
+                        done: true,
+                        thumb_entries: Vec::new(),
+                    },
+                );
             }
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.len() <= 180_000 {
-                    return Ok(path);
+            return;
+        }
+
+        let partition_res = spawn_blocking(move || {
+            let thumb_dir = std::env::temp_dir().join("image_select_cache").join("thumbs");
+            let video_preview_dir = std::env::temp_dir()
+                .join("image_select_cache")
+                .join("video_previews");
+            let mut cached_thumbs: Vec<(String, String)> = Vec::new();
+            let mut cached_video_previews: Vec<(String, String)> = Vec::new();
+            let mut pending_video_previews: Vec<String> = Vec::new();
+            let mut work_items: Vec<(PrewarmItem, Option<String>, bool, bool, bool)> = Vec::new();
+            let mut pending_thumb_total = 0usize;
+
+            for item in items {
+                if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                    return None;
+                }
+                let is_video = item.media_type == "video";
+                let src_opt = if is_video {
+                    item.video_path.clone()
+                } else {
+                    item.jpg_path.clone().or_else(|| item.raw_path.clone())
+                };
+                let is_raw = !is_video && item.jpg_path.is_none() && item.raw_path.is_some();
+
+                let mut thumb_cached = false;
+                if let Some(ref src) = src_opt {
+                    let thumb_file = thumb_cache_file(&thumb_dir, src, is_raw);
+                    if thumb_file.exists() {
+                        thumb_cached = true;
+                        cached_thumbs.push((src.clone(), thumb_file.to_string_lossy().to_string()));
+                    }
+                    if is_video {
+                        let vp_file = video_hover_preview_cache_file(&video_preview_dir, src);
+                        if vp_file.is_file() {
+                            cached_video_previews
+                                .push((src.clone(), vp_file.to_string_lossy().to_string()));
+                        } else {
+                            pending_video_previews.push(src.clone());
+                        }
+                    }
+                } else {
+                    thumb_cached = true;
+                }
+
+                if !thumb_cached {
+                    pending_thumb_total += 1;
+                }
+                if !thumb_cached || (item.needs_exif && src_opt.is_some()) {
+                    work_items.push((item, src_opt, is_raw, is_video, thumb_cached));
+                }
+            }
+
+            Some((
+                cached_thumbs,
+                work_items,
+                pending_thumb_total,
+                cached_video_previews,
+                pending_video_previews,
+            ))
+        })
+        .await;
+
+        let Some((
+            cached_thumbs,
+            work_items,
+            pending_thumb_total,
+            cached_video_previews,
+            pending_video_previews,
+        )) = partition_res.ok().flatten()
+        else {
+            return;
+        };
+
+        if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+            return;
+        }
+
+        if !cached_video_previews.is_empty() {
+            for chunk in cached_video_previews.chunks(200) {
+                if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                    return;
+                }
+                let _ = app.emit(
+                    "video-preview-ready",
+                    VideoPreviewBatchPayload {
+                        session_id,
+                        entries: chunk.to_vec(),
+                    },
+                );
+            }
+        }
+
+        if !pending_video_previews.is_empty() {
+            let app_video = app.clone();
+            tauri::async_runtime::spawn(async move {
+                for src in pending_video_previews {
+                    if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                        return;
+                    }
+                    for _ in 0..8 {
+                        if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                            return;
+                        }
+                        if HIGH_PRIO_DECODES.load(Ordering::Relaxed) == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                    if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                        return;
+                    }
+                    let Ok(permit) = video_preview_semaphore().clone().acquire_owned().await else {
+                        return;
+                    };
+                    if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                        drop(permit);
+                        return;
+                    }
+                    let src_cloned = src.clone();
+                    let out = spawn_blocking(move || ensure_video_hover_preview_sync(&src_cloned)).await;
+                    drop(permit);
+                    if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                        return;
+                    }
+                    if let Ok(Ok(preview_path)) = out {
+                        let _ = app_video.emit(
+                            "video-preview-ready",
+                            VideoPreviewBatchPayload {
+                                session_id,
+                                entries: vec![(src, preview_path)],
+                            },
+                        );
+                    }
+                }
+            });
+        }
+
+        let mut loaded_count = 0usize;
+        if cached_thumbs.is_empty() {
+            let _ = app.emit(
+                "prewarm-progress",
+                PrewarmProgressPayload {
+                    session_id,
+                    loaded: 0,
+                    total: pending_thumb_total,
+                    done: pending_thumb_total == 0,
+                    thumb_entries: Vec::new(),
+                },
+            );
+        } else {
+            let chunks: Vec<Vec<(String, String)>> =
+                cached_thumbs.chunks(300).map(|c| c.to_vec()).collect();
+            let last_idx = chunks.len().saturating_sub(1);
+            for (ci, chunk) in chunks.into_iter().enumerate() {
+                if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                    return;
+                }
+                let _ = app.emit(
+                    "prewarm-progress",
+                    PrewarmProgressPayload {
+                        session_id,
+                        loaded: 0,
+                        total: pending_thumb_total,
+                        done: pending_thumb_total == 0 && ci == last_idx,
+                        thumb_entries: chunk,
+                    },
+                );
+            }
+        }
+
+        if work_items.is_empty() {
+            return;
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
+        let bg_sem = Arc::new(Semaphore::new(workers));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+            bool,
+            Option<(String, String)>,
+            Option<(String, db::ExifCacheUpdate, ExifPatchPayload)>,
+        )>();
+
+        // Decouple producer from consumer so rx.recv() streams real-time progress immediately
+        let producer_tx = tx.clone();
+        drop(tx);
+        tauri::async_runtime::spawn(async move {
+            for (item, src_opt, is_raw, is_video, already_thumb_cached) in work_items {
+                if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                    break;
+                }
+                let Ok(permit) = bg_sem.clone().acquire_owned().await else {
+                    break;
+                };
+                if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                    drop(permit);
+                    break;
+                }
+
+                let worker_tx = producer_tx.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _p = permit;
+                    for _ in 0..5 {
+                        if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                            return;
+                        }
+                        if HIGH_PRIO_DECODES.load(Ordering::Relaxed) == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                    if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                        return;
+                    }
+
+                    let res = spawn_blocking(move || {
+                        let thumb_pair = if !already_thumb_cached {
+                            if let Some(ref src) = src_opt {
+                                ensure_thumbnail_sync(src, is_raw, is_video)
+                                    .ok()
+                                    .map(|tp| (src.clone(), tp))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        let exif_out = if item.needs_exif {
+                            if let Some(ref src) = src_opt {
+                                if is_video {
+                                    let vmeta = video_ai::read_video_metadata_fast(Path::new(src));
+                                    if vmeta.camera.is_some() || vmeta.date_taken.is_some() {
+                                        let upd = db::ExifCacheUpdate {
+                                            id: item.id.clone(),
+                                            camera: vmeta.camera.clone(),
+                                            lens: None,
+                                            focal_length: None,
+                                            date_taken: vmeta.date_taken.clone(),
+                                        };
+                                        let patch = ExifPatchPayload {
+                                            id: item.id,
+                                            camera: vmeta.camera,
+                                            lens: None,
+                                            focal_length: None,
+                                            date_taken: vmeta.date_taken,
+                                        };
+                                        Some((item.root_dir, upd, patch))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    let info = media::read_exif_header_fast(src);
+                                    let upd = db::ExifCacheUpdate {
+                                        id: item.id.clone(),
+                                        camera: info.camera.clone(),
+                                        lens: info.lens.clone(),
+                                        focal_length: info.focal_length.clone(),
+                                        date_taken: info.date_taken.clone(),
+                                    };
+                                    let patch = ExifPatchPayload {
+                                        id: item.id,
+                                        camera: info.camera,
+                                        lens: info.lens,
+                                        focal_length: info.focal_length,
+                                        date_taken: info.date_taken,
+                                    };
+                                    Some((item.root_dir, upd, patch))
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        (!already_thumb_cached, thumb_pair, exif_out)
+                    })
+                    .await;
+
+                    if let Ok(payload) = res {
+                        let _ = worker_tx.send(payload);
+                    } else if !already_thumb_cached {
+                        let _ = worker_tx.send((true, None, None));
+                    }
+                });
+            }
+            drop(producer_tx);
+        });
+
+        let mut pending_thumbs: Vec<(String, String)> = Vec::new();
+        let mut pending_exif: Vec<(String, db::ExifCacheUpdate, ExifPatchPayload)> = Vec::new();
+        let mut since_last_emit = 0usize;
+        let mut first_tick_emitted = false;
+        let mut last_emit = Instant::now();
+        let mut last_exif_flush = Instant::now();
+
+        while let Some((counts_for_thumb, thumb_pair, exif_out)) = rx.recv().await {
+            if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+                return;
+            }
+            if counts_for_thumb && pending_thumb_total > 0 {
+                loaded_count = (loaded_count + 1).min(pending_thumb_total);
+                since_last_emit += 1;
+            }
+            if let Some(tp) = thumb_pair {
+                pending_thumbs.push(tp);
+            }
+            if let Some(ex) = exif_out {
+                pending_exif.push(ex);
+            }
+
+            if pending_exif.len() >= 48
+                || (!pending_exif.is_empty() && last_exif_flush.elapsed() >= Duration::from_millis(600))
+            {
+                flush_exif_updates_by_root_async(&app, session_id, &mut pending_exif).await;
+                last_exif_flush = Instant::now();
+            }
+            if pending_thumb_total > 0 {
+                let should_emit = (!first_tick_emitted
+                    && (since_last_emit > 0 || !pending_thumbs.is_empty()))
+                    || since_last_emit >= 12
+                    || pending_thumbs.len() >= 12
+                    || ((since_last_emit > 0 || !pending_thumbs.is_empty())
+                        && last_emit.elapsed() >= Duration::from_millis(120));
+                if should_emit {
+                    let batch = std::mem::take(&mut pending_thumbs);
+                    let _ = app.emit(
+                        "prewarm-progress",
+                        PrewarmProgressPayload {
+                            session_id,
+                            loaded: loaded_count,
+                            total: pending_thumb_total,
+                            done: false,
+                            thumb_entries: batch,
+                        },
+                    );
+                    since_last_emit = 0;
+                    first_tick_emitted = true;
+                    last_emit = Instant::now();
                 }
             }
         }
 
-        let source_bytes = if is_raw {
-            // For RAW thumbnails, prefer a medium embedded JPEG (~80KB-1.5MB) if present for speed
-            let raw_bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            if let Some(med) = extract_medium_embedded_jpeg(&raw_bytes) {
-                med.to_vec()
-            } else {
-                let preview_path = ensure_raw_preview_sync(&path)?;
-                fs::read(&preview_path).map_err(|e| e.to_string())?
+        if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+            return;
+        }
+        flush_exif_updates_by_root_async(&app, session_id, &mut pending_exif).await;
+        if PREWARM_SESSION_ID.load(Ordering::Relaxed) != session_id {
+            return;
+        }
+        if pending_thumb_total > 0 {
+            let _ = app.emit(
+                "prewarm-progress",
+                PrewarmProgressPayload {
+                    session_id,
+                    loaded: pending_thumb_total,
+                    total: pending_thumb_total,
+                    done: true,
+                    thumb_entries: std::mem::take(&mut pending_thumbs),
+                },
+            );
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_paths_exist(paths: Vec<String>) -> Result<HashMap<String, bool>, String> {
+    spawn_blocking(move || {
+        let mut out = HashMap::new();
+        for p in paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                out.insert(p.clone(), Path::new(trimmed).is_dir());
             }
-        } else {
-            fs::read(&path).map_err(|e| e.to_string())?
-        };
-
-        let decoded = image::load_from_memory(&source_bytes)
-            .map_err(|e| format!("解码图片失败: {}", e))?;
-        let oriented = media::apply_exif_orientation(decoded, &source_bytes);
-
-        let thumb = if oriented.width() > 420 || oriented.height() > 420 {
-            oriented.resize(420, 420, FilterType::Triangle)
-        } else {
-            oriented
-        };
-
-        let mut out = Cursor::new(Vec::with_capacity(32_768));
-        thumb
-            .write_to(&mut out, image::ImageFormat::Jpeg)
-            .map_err(|e| format!("编码缩略图失败: {}", e))?;
-
-        fs::write(&thumb_file, out.into_inner()).map_err(|e| format!("写入缩略图失败: {}", e))?;
-        Ok(thumb_file.to_string_lossy().to_string())
+        }
+        out
     })
     .await
-    .map_err(|e| format!("缩略图任务异常: {}", e))?
+    .map_err(|e| format!("检查路径异常: {}", e))
+}
+
+#[tauri::command]
+async fn inspect_relocate_target(new_path: String) -> Result<RelocateInspectResult, String> {
+    spawn_blocking(move || {
+        let root = Path::new(new_path.trim());
+        if !root.is_dir() {
+            return Ok(RelocateInspectResult {
+                exists: false,
+                has_db: false,
+                media_count: 0,
+            });
+        }
+        let has_db = root.join(".image_select.db").exists();
+        let mut media_count = 0usize;
+        for entry in WalkDir::new(root).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if is_ext_in(ext, IMAGE_EXTS) || is_ext_in(ext, RAW_EXTS) || is_ext_in(ext, VIDEO_EXTS) {
+                    media_count += 1;
+                }
+            }
+        }
+        Ok(RelocateInspectResult {
+            exists: true,
+            has_db,
+            media_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("检测目标目录异常: {}", e))?
+}
+
+pub(crate) fn relocate_library_paths(store: &mut library::LibraryStore, old_path: &str, new_path: &str) {
+    let old_key = norm_dedup_key(old_path);
+    let new_key = norm_dedup_key(new_path);
+    if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+        return;
+    }
+
+    // Relocate history entries with dedup/merge if new_path already exists
+    let mut old_hist_idx: Option<usize> = None;
+    let mut new_hist_idx: Option<usize> = None;
+    for (idx, h) in store.history.iter().enumerate() {
+        let k = norm_dedup_key(&h.path);
+        if k == old_key && old_hist_idx.is_none() {
+            old_hist_idx = Some(idx);
+        } else if k == new_key && new_hist_idx.is_none() {
+            new_hist_idx = Some(idx);
+        }
+    }
+    let rewrite_opt_id = |opt: &Option<String>| -> Option<String> {
+        opt.as_ref().map(|id| {
+            db::rewrite_path_prefix(id, old_path, new_path).unwrap_or_else(|| id.clone())
+        })
+    };
+
+    match (old_hist_idx, new_hist_idx) {
+        (Some(oi), Some(ni)) => {
+            let old_entry = store.history[oi].clone();
+            let target = &mut store.history[ni];
+            if target.note.trim().is_empty() && !old_entry.note.trim().is_empty() {
+                target.note = old_entry.note;
+            }
+            target.last_opened_ms = target.last_opened_ms.max(old_entry.last_opened_ms);
+            if target.total == 0 && old_entry.total > 0 {
+                target.total = old_entry.total;
+                target.reviewed = old_entry.reviewed;
+                target.kept = old_entry.kept;
+            }
+            if target.last_item_id.is_none() && old_entry.last_item_id.is_some() {
+                target.last_item_id = rewrite_opt_id(&old_entry.last_item_id);
+                target.last_item_name = old_entry.last_item_name;
+            }
+            store.history.remove(oi);
+        }
+        (Some(oi), None) => {
+            store.history[oi].path = new_path.to_string();
+            store.history[oi].last_item_id = rewrite_opt_id(&store.history[oi].last_item_id);
+        }
+        _ => {}
+    }
+
+    // Relocate all matching folder references across every project
+    for proj in &mut store.projects {
+        proj.last_item_id = rewrite_opt_id(&proj.last_item_id);
+        let mut seen_new = false;
+        let mut carried_note = String::new();
+        for f in &proj.folders {
+            let k = norm_dedup_key(&f.path);
+            if k == new_key {
+                seen_new = true;
+            } else if k == old_key && !f.note.trim().is_empty() {
+                carried_note = f.note.clone();
+            }
+        }
+        if seen_new {
+            if !carried_note.is_empty() {
+                for f in &mut proj.folders {
+                    if norm_dedup_key(&f.path) == new_key && f.note.trim().is_empty() {
+                        f.note = carried_note.clone();
+                    }
+                }
+            }
+            proj.folders.retain(|f| norm_dedup_key(&f.path) != old_key);
+        } else {
+            for f in &mut proj.folders {
+                if norm_dedup_key(&f.path) == old_key {
+                    f.path = new_path.to_string();
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn relocate_folder_path(
+    app: tauri::AppHandle,
+    old_path: String,
+    new_path: String,
+) -> Result<RelocateFolderResult, String> {
+    let new_trimmed = new_path.trim().to_string();
+    let old_trimmed = old_path.trim().to_string();
+    let root = Path::new(&new_trimmed);
+    if !root.is_dir() {
+        return Err(format!("所选重定向目标不是有效文件夹: {}", new_trimmed));
+    }
+
+    let old_for_db = old_trimmed.clone();
+    let new_for_db = new_trimmed.clone();
+    let migrated_db_rows = spawn_blocking(move || {
+        db::migrate_root_path(Path::new(&new_for_db), Some(&old_for_db))
+    })
+    .await
+    .map_err(|e| format!("迁移目录数据库异常: {}", e))??;
+
+    let old_for_lib = old_trimmed.clone();
+    let new_for_lib = new_trimmed.clone();
+    let updated_library = spawn_blocking(move || {
+        let mut store = library::load_library_sync(&app)?;
+        relocate_library_paths(&mut store, &old_for_lib, &new_for_lib);
+        library::save_library_sync(&app, &store)?;
+        Ok::<library::LibraryStore, String>(store)
+    })
+    .await
+    .map_err(|e| format!("更新项目库路径异常: {}", e))??;
+
+    Ok(RelocateFolderResult {
+        old_path: old_trimmed,
+        new_path: new_trimmed,
+        migrated_db_rows,
+        updated_library,
+    })
 }
 
 pub(crate) fn get_media_details_sync(
@@ -713,8 +2120,16 @@ pub(crate) fn get_media_details_sync(
         let histogram = thumb_src
             .as_deref()
             .and_then(media::compute_histogram_from_path);
+        let vmeta = video_ai::read_video_metadata_full(Path::new(vid));
+        let mut exif = media::ExifInfo::default();
+        exif.camera = vmeta.camera;
+        exif.date_taken = vmeta.date_taken;
+        exif.dimensions = match (vmeta.width, vmeta.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{} × {}", w, h)),
+            _ => None,
+        };
         return Ok(media::MediaDetails {
-            exif: media::ExifInfo::default(),
+            exif,
             histogram,
             focus: None,
         });
@@ -1862,6 +3277,7 @@ pub fn run() {
             copy_files_to_clipboard,
             get_raw_preview,
             get_thumbnail,
+            get_video_hover_preview,
             get_media_details,
             get_focus_peaking_map,
             get_exposure_clipping_map,
@@ -1869,6 +3285,12 @@ pub fn run() {
             get_focus_crop_preview,
             move_items_to_trash,
             prefetch_raw_previews,
+            start_folder_prewarm,
+            cancel_folder_prewarm,
+            check_paths_exist,
+            list_subdirectories_batch,
+            inspect_relocate_target,
+            relocate_folder_path,
             get_cache_stats,
             clear_cache,
             extract_kept_files,
@@ -2010,6 +3432,10 @@ mod tests {
             focal_length: None,
             date_taken: None,
             modified_ms: 123456,
+            exif_checked: false,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
         };
         db::save_changes(&db_dir, &[sample_change]).unwrap();
         let fts_hits = db::search_fts(&db_dir, "背影").unwrap();
@@ -2121,6 +3547,10 @@ mod tests {
             focal_length: item_a.focal_length.clone(),
             date_taken: item_a.date_taken.clone(),
             modified_ms: item_a.modified_ms,
+            exif_checked: true,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
         };
         db::save_changes(&dir_a, &[change_a]).unwrap();
 
@@ -2180,6 +3610,10 @@ mod tests {
             focal_length: item.focal_length.clone(),
             date_taken: item.date_taken.clone(),
             modified_ms: item.modified_ms,
+            exif_checked: true,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
         };
         db::save_changes(&base, &[change]).unwrap();
         let saved = db::load_saved_map(&base).unwrap();
@@ -2357,6 +3791,10 @@ mod tests {
                     focal_length: None,
                     date_taken: None,
                     modified_ms: rot_item.modified_ms,
+                    exif_checked: false,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
                 },
                 db::ItemChange {
                     id: sub_item.id.clone(),
@@ -2376,6 +3814,10 @@ mod tests {
                     focal_length: None,
                     date_taken: None,
                     modified_ms: sub_item.modified_ms,
+                    exif_checked: false,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
                 },
             ],
         )
@@ -2512,6 +3954,10 @@ mod tests {
             focal_length: Some("35 mm".to_string()),
             date_taken: Some("2026-12-06 02:15:00".to_string()),
             modified_ms: 4242,
+            exif_checked: true,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
         };
         db::save_changes(&base, &[ch]).unwrap();
         let reloaded = db::load_saved_map(&base).unwrap();
@@ -2653,6 +4099,492 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn test_fast_scan_exif_checked_and_race_free_exif_cache() {
+        let base = std::env::temp_dir().join("image_select_fast_exif_test_2026");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let seed = base.join("seed");
+        tutorial::ensure_samples_in_dir(&seed).unwrap();
+        fs::copy(seed.join("01_金色山峦_成对示例.JPG"), base.join("WITH_EXIF.jpg")).unwrap();
+        let _ = fs::remove_dir_all(&seed);
+
+        let no_exif_img = image::RgbImage::from_pixel(32, 32, image::Rgb([120, 140, 160]));
+        no_exif_img.save(base.join("NO_EXIF.png")).unwrap();
+
+        let base_str = base.to_string_lossy().to_string();
+        let items = scan_single_directory_internal(&base_str, false, true, None, 1).unwrap();
+        assert_eq!(items.len(), 2);
+
+        let no_exif_item = items.iter().find(|i| i.base_name == "NO_EXIF").unwrap();
+        assert!(no_exif_item.camera.is_none());
+
+        // Simulate user culling immediately after instant list open, before background EXIF finishes
+        save_item_changes_sync(
+            Some(&base_str),
+            &[ScopedItemChange {
+                root_dir: base_str.clone(),
+                change: db::ItemChange {
+                    id: no_exif_item.id.clone(),
+                    dir_path: no_exif_item.dir_path.clone(),
+                    base_name: no_exif_item.base_name.clone(),
+                    media_type: no_exif_item.media_type.clone(),
+                    jpg_path: no_exif_item.jpg_path.clone(),
+                    raw_path: no_exif_item.raw_path.clone(),
+                    video_path: no_exif_item.video_path.clone(),
+                    status: "keep".to_string(),
+                    rating: 5,
+                    color_label: "green".to_string(),
+                    tags: vec!["静物".to_string()],
+                    description: "race-safe".to_string(),
+                    camera: None,
+                    lens: None,
+                    focal_length: None,
+                    date_taken: None,
+                    modified_ms: no_exif_item.modified_ms,
+                    exif_checked: false,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
+                },
+            }],
+            false,
+        )
+        .unwrap();
+
+        // Background EXIF completes for EXIF-less PNG -> marks exif_checked=1 WITHOUT overwriting cull state
+        db::update_exif_cache(
+            &base,
+            &[db::ExifCacheUpdate {
+                id: no_exif_item.id.clone(),
+                camera: None,
+                lens: None,
+                focal_length: None,
+                date_taken: None,
+            }],
+        )
+        .unwrap();
+
+        let saved = db::load_saved_map(&base).unwrap();
+        let meta = saved.get(&no_exif_item.id).unwrap();
+        assert!(meta.exif_checked, "EXIF-less image must be cached as checked");
+        assert_eq!(meta.status, "keep");
+        assert_eq!(meta.rating, 5);
+        assert_eq!(meta.color_label, "green");
+        assert_eq!(meta.tags, vec!["静物".to_string()]);
+        assert_eq!(meta.description, "race-safe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_relocate_folder_migrates_db_tags_fts_and_library_refs() {
+        let base = std::env::temp_dir().join("image_select_relocate_test_2026");
+        let _ = fs::remove_dir_all(&base);
+        let old_dir = base.join("Shoot");
+        let old_sub = old_dir.join("Day2");
+        let new_dir = base.join("Moved").join("Shoot_Archive");
+        let third_dir = base.join("Final_Spot");
+        fs::create_dir_all(&old_sub).unwrap();
+        fs::create_dir_all(new_dir.parent().unwrap()).unwrap();
+
+        // Prefix boundary sanity check: "Shoot" must NOT match "Shoot2"
+        assert!(db::rewrite_path_prefix(
+            &format!("{}\\a.jpg", old_dir.to_string_lossy()),
+            &old_dir.to_string_lossy(),
+            &new_dir.to_string_lossy()
+        )
+        .is_some());
+        assert!(db::rewrite_path_prefix(
+            &format!("{}2\\a.jpg", old_dir.to_string_lossy()),
+            &old_dir.to_string_lossy(),
+            &new_dir.to_string_lossy()
+        )
+        .is_none());
+
+        let px = image::RgbImage::from_pixel(24, 24, image::Rgb([200, 180, 160]));
+        px.save(old_dir.join("A.jpg")).unwrap();
+        px.save(old_sub.join("B.jpg")).unwrap();
+
+        let old_str = old_dir.to_string_lossy().to_string();
+        let initial = scan_single_directory_sync(&old_str, true).unwrap();
+        assert_eq!(initial.len(), 2);
+        let item_a = initial.iter().find(|i| i.base_name == "A").unwrap();
+        let item_b = initial.iter().find(|i| i.base_name == "B").unwrap();
+
+        save_item_changes_sync(
+            Some(&old_str),
+            &[
+                ScopedItemChange {
+                    root_dir: old_str.clone(),
+                    change: db::ItemChange {
+                        id: item_a.id.clone(),
+                        dir_path: item_a.dir_path.clone(),
+                        base_name: item_a.base_name.clone(),
+                        media_type: item_a.media_type.clone(),
+                        jpg_path: item_a.jpg_path.clone(),
+                        raw_path: item_a.raw_path.clone(),
+                        video_path: item_a.video_path.clone(),
+                        status: "keep".to_string(),
+                        rating: 5,
+                        color_label: "green".to_string(),
+                        tags: vec!["人像".to_string(), "精选".to_string()],
+                        description: "婚礼主摄影".to_string(),
+                        camera: item_a.camera.clone(),
+                        lens: item_a.lens.clone(),
+                        focal_length: item_a.focal_length.clone(),
+                        date_taken: item_a.date_taken.clone(),
+                        modified_ms: item_a.modified_ms,
+                        exif_checked: true,
+                        rotation: 0,
+                        flip_h: false,
+                        flip_v: false,
+                    },
+                },
+                ScopedItemChange {
+                    root_dir: old_str.clone(),
+                    change: db::ItemChange {
+                        id: item_b.id.clone(),
+                        dir_path: item_b.dir_path.clone(),
+                        base_name: item_b.base_name.clone(),
+                        media_type: item_b.media_type.clone(),
+                        jpg_path: item_b.jpg_path.clone(),
+                        raw_path: item_b.raw_path.clone(),
+                        video_path: item_b.video_path.clone(),
+                        status: "reject".to_string(),
+                        rating: 1,
+                        color_label: "red".to_string(),
+                        tags: vec!["闭眼".to_string()],
+                        description: "眨眼废片".to_string(),
+                        camera: item_b.camera.clone(),
+                        lens: item_b.lens.clone(),
+                        focal_length: item_b.focal_length.clone(),
+                        date_taken: item_b.date_taken.clone(),
+                        modified_ms: item_b.modified_ms,
+                        exif_checked: true,
+                        rotation: 0,
+                        flip_h: false,
+                        flip_v: false,
+                    },
+                },
+            ],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(db::search_fts(&old_dir, "婚礼").unwrap(), vec![item_a.id.clone()]);
+
+        // Move folder on disk to new_dir
+        fs::rename(&old_dir, &new_dir).unwrap();
+        let new_str = new_dir.to_string_lossy().to_string();
+
+        let migrated_count = db::migrate_root_path(&new_dir, Some(&old_str)).unwrap();
+        assert_eq!(migrated_count, 2);
+
+        let after_move = scan_single_directory_sync(&new_str, true).unwrap();
+        assert_eq!(after_move.len(), 2);
+        let moved_a = after_move.iter().find(|i| i.base_name == "A").unwrap();
+        let moved_b = after_move.iter().find(|i| i.base_name == "B").unwrap();
+        assert!(moved_a.id.contains(&new_str));
+        assert_eq!(moved_a.status, "keep");
+        assert_eq!(moved_a.rating, 5);
+        assert_eq!(moved_a.color_label, "green");
+        assert_eq!(moved_a.tags, vec!["人像".to_string(), "精选".to_string()]);
+        assert_eq!(moved_a.description, "婚礼主摄影");
+        assert_eq!(moved_b.status, "reject");
+        assert_eq!(moved_b.rating, 1);
+        assert_eq!(moved_b.tags, vec!["闭眼".to_string()]);
+
+        assert_eq!(db::search_fts(&new_dir, "婚礼").unwrap(), vec![moved_a.id.clone()]);
+
+        // Auto-detect fallback: move again to third_dir and scan directly without explicit hint
+        fs::rename(&new_dir, &third_dir).unwrap();
+        let third_str = third_dir.to_string_lossy().to_string();
+        let auto_moved = scan_single_directory_sync(&third_str, true).unwrap();
+        let auto_a = auto_moved.iter().find(|i| i.base_name == "A").unwrap();
+        assert_eq!(auto_a.status, "keep");
+        assert_eq!(auto_a.rating, 5);
+        assert_eq!(auto_a.tags, vec!["人像".to_string(), "精选".to_string()]);
+
+        // Verify LibraryStore path updates, last_item_id rewrite, deduplication, and legacy JSON compat
+        let legacy_json = r#"{"history":[{"path":"C:\\old","note":"","total":1,"reviewed":1,"kept":1,"last_opened_ms":5}],"projects":[]}"#;
+        let legacy_store: library::LibraryStore = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_store.history[0].last_item_id.is_none());
+
+        let mut store = library::LibraryStore::default();
+        store.history.push(library::HistoryEntry {
+            path: old_str.clone(),
+            note: "外景备注".to_string(),
+            total: 2,
+            reviewed: 2,
+            kept: 1,
+            last_opened_ms: 1000,
+            last_item_id: Some(item_a.id.clone()),
+            last_item_name: Some("A".to_string()),
+        });
+        store.projects.push(library::Project {
+            id: "p1".to_string(),
+            name: "Project 1".to_string(),
+            note: String::new(),
+            folders: vec![library::ProjectFolder {
+                path: old_str.clone(),
+                note: "主目录".to_string(),
+            }],
+            created_ms: 100,
+            last_item_id: Some(item_b.id.clone()),
+            last_item_name: Some("B".to_string()),
+        });
+        store.projects.push(library::Project {
+            id: "p2".to_string(),
+            name: "Project 2".to_string(),
+            note: String::new(),
+            folders: vec![
+                library::ProjectFolder {
+                    path: old_str.clone(),
+                    note: "待合并备注".to_string(),
+                },
+                library::ProjectFolder {
+                    path: new_str.clone(),
+                    note: String::new(),
+                },
+            ],
+            created_ms: 200,
+            last_item_id: None,
+            last_item_name: None,
+        });
+
+        relocate_library_paths(&mut store, &old_str, &new_str);
+        assert_eq!(store.history.len(), 1);
+        assert_eq!(store.history[0].path, new_str);
+        assert_eq!(store.history[0].note, "外景备注");
+        assert_eq!(store.history[0].last_item_id.as_deref(), Some(moved_a.id.as_str()));
+        assert_eq!(store.history[0].last_item_name.as_deref(), Some("A"));
+        assert_eq!(store.projects[0].folders.len(), 1);
+        assert_eq!(store.projects[0].folders[0].path, new_str);
+        assert_eq!(store.projects[0].folders[0].note, "主目录");
+        assert_eq!(store.projects[0].last_item_id.as_deref(), Some(moved_b.id.as_str()));
+        assert_eq!(store.projects[0].last_item_name.as_deref(), Some("B"));
+        assert_eq!(store.projects[1].folders.len(), 1);
+        assert_eq!(store.projects[1].folders[0].path, new_str);
+        assert_eq!(store.projects[1].folders[0].note, "待合并备注");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_prewarm_progress_streams_incrementally() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sem = Arc::new(Semaphore::new(2));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+            let producer_done = Arc::new(AtomicBool::new(false));
+            let producer_done_flag = Arc::clone(&producer_done);
+
+            let producer_tx = tx.clone();
+            drop(tx);
+            tokio::spawn(async move {
+                for idx in 0..12usize {
+                    let Ok(permit) = sem.clone().acquire_owned().await else {
+                        break;
+                    };
+                    let worker_tx = producer_tx.clone();
+                    tokio::spawn(async move {
+                        let _p = permit;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = worker_tx.send(idx);
+                    });
+                }
+                // Wait long enough before returning only in the sense that producer loop itself took multiple batches;
+                // once last permit acquired there may still be 2 workers running, or even earlier:
+                producer_done_flag.store(true, Ordering::SeqCst);
+                drop(producer_tx);
+            });
+
+            let mut received_before_producer_done = 0usize;
+            let mut total_received = 0usize;
+            while let Some(_item) = rx.recv().await {
+                if !producer_done.load(Ordering::SeqCst) {
+                    received_before_producer_done += 1;
+                }
+                total_received += 1;
+            }
+            assert_eq!(total_received, 12);
+            assert!(
+                received_before_producer_done > 0,
+                "consumer must receive items while producer is still acquiring permits (got {})",
+                received_before_producer_done
+            );
+        });
+    }
+
+    #[test]
+    fn test_list_media_subdirectories_tree_and_counts() {
+        let base = std::env::temp_dir().join("image_select_subdirs_tree_test_2026");
+        let _ = fs::remove_dir_all(&base);
+
+        let d1 = base.join("Day1");
+        let d2 = base.join("Day2");
+        let d10 = base.join("Day10");
+        let d2_a = d2.join("CameraA");
+        let d2_b = d2.join("CameraB");
+        let empty_dir = base.join("EmptyFolder");
+        let hidden_dir = base.join(".hidden_cache");
+
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2_a).unwrap();
+        fs::create_dir_all(&d2_b).unwrap();
+        fs::create_dir_all(&d10).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+
+        // Root direct photo should not appear as a subdirectory entry
+        fs::write(base.join("ROOT_ONLY.JPG"), b"jpg").unwrap();
+        // Day1: paired JPG+RAW counts as 1 + 1 MP4 = 2
+        fs::write(d1.join("IMG_001.JPG"), b"jpg").unwrap();
+        fs::write(d1.join("IMG_001.NEF"), b"raw").unwrap();
+        fs::write(d1.join("CLIP_01.MP4"), b"mp4").unwrap();
+        // Day2/CameraA: 2 images, Day2/CameraB: 1 image -> Day2 total_count = 3, direct_count = 0
+        fs::write(d2_a.join("A1.JPG"), b"jpg").unwrap();
+        fs::write(d2_a.join("A2.ARW"), b"raw").unwrap();
+        fs::write(d2_b.join("B1.JPG"), b"jpg").unwrap();
+        // Day10: 1 image (natural order places Day1, Day2, Day10)
+        fs::write(d10.join("Z1.JPG"), b"jpg").unwrap();
+        // Ignored / non-media
+        fs::write(empty_dir.join("notes.txt"), b"txt").unwrap();
+        fs::write(hidden_dir.join("IGNORED.JPG"), b"jpg").unwrap();
+
+        let entries = list_media_subdirectories_sync(&base.to_string_lossy()).unwrap();
+        let summary: Vec<(&str, usize, usize, usize)> = entries
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.depth, e.direct_count, e.total_count))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Day1", 1, 2, 2),
+                ("Day2", 1, 0, 3),
+                ("Day2/CameraA", 2, 2, 2),
+                ("Day2/CameraB", 2, 1, 1),
+                ("Day10", 1, 1, 1),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parent_child_db_review_inheritance() {
+        let base = std::env::temp_dir().join("image_select_parent_child_db_test_2026");
+        let _ = fs::remove_dir_all(&base);
+        let parent = base.join("Wedding");
+        let child_a = parent.join("CamA");
+        let child_b = parent.join("CamB");
+        fs::create_dir_all(&child_a).unwrap();
+        fs::create_dir_all(&child_b).unwrap();
+
+        fs::write(child_a.join("A_001.JPG"), b"jpg_a").unwrap();
+        fs::write(child_b.join("B_001.JPG"), b"jpg_b").unwrap();
+
+        let parent_str = parent.to_string_lossy().to_string();
+        let child_a_str = child_a.to_string_lossy().to_string();
+        let child_b_str = child_b.to_string_lossy().to_string();
+
+        // 1. Open parent recursively and review A_001 -> open child_a directly -> must inherit keep/rating/tags
+        let parent_items = scan_single_directory_internal(&parent_str, true, false, None, 0).unwrap();
+        assert_eq!(parent_items.len(), 2);
+        let item_a = parent_items.iter().find(|i| i.base_name == "A_001").unwrap();
+        save_item_changes_sync(
+            Some(&parent_str),
+            &[ScopedItemChange {
+                root_dir: parent_str.clone(),
+                change: db::ItemChange {
+                    id: item_a.id.clone(),
+                    dir_path: item_a.dir_path.clone(),
+                    base_name: item_a.base_name.clone(),
+                    media_type: item_a.media_type.clone(),
+                    jpg_path: item_a.jpg_path.clone(),
+                    raw_path: item_a.raw_path.clone(),
+                    video_path: item_a.video_path.clone(),
+                    status: "keep".to_string(),
+                    rating: 5,
+                    color_label: "green".to_string(),
+                    tags: vec!["主摄".to_string()],
+                    description: "from parent".to_string(),
+                    camera: item_a.camera.clone(),
+                    lens: item_a.lens.clone(),
+                    focal_length: item_a.focal_length.clone(),
+                    date_taken: item_a.date_taken.clone(),
+                    modified_ms: item_a.modified_ms,
+                    exif_checked: true,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
+                },
+            }],
+            false,
+        )
+        .unwrap();
+
+        let child_a_items = scan_single_directory_internal(&child_a_str, true, false, None, 0).unwrap();
+        assert_eq!(child_a_items.len(), 1);
+        assert_eq!(child_a_items[0].status, "keep");
+        assert_eq!(child_a_items[0].rating, 5);
+        assert_eq!(child_a_items[0].color_label, "green");
+        assert_eq!(child_a_items[0].tags, vec!["主摄".to_string()]);
+        assert_eq!(child_a_items[0].description, "from parent");
+
+        // 2. Review B_001 directly inside child_b -> reopen parent recursively -> must inherit reject/rating/tags
+        let child_b_items = scan_single_directory_internal(&child_b_str, true, false, None, 0).unwrap();
+        assert_eq!(child_b_items.len(), 1);
+        let item_b = &child_b_items[0];
+        save_item_changes_sync(
+            Some(&child_b_str),
+            &[ScopedItemChange {
+                root_dir: child_b_str.clone(),
+                change: db::ItemChange {
+                    id: item_b.id.clone(),
+                    dir_path: item_b.dir_path.clone(),
+                    base_name: item_b.base_name.clone(),
+                    media_type: item_b.media_type.clone(),
+                    jpg_path: item_b.jpg_path.clone(),
+                    raw_path: item_b.raw_path.clone(),
+                    video_path: item_b.video_path.clone(),
+                    status: "reject".to_string(),
+                    rating: 2,
+                    color_label: "red".to_string(),
+                    tags: vec!["虚焦".to_string()],
+                    description: "from child".to_string(),
+                    camera: item_b.camera.clone(),
+                    lens: item_b.lens.clone(),
+                    focal_length: item_b.focal_length.clone(),
+                    date_taken: item_b.date_taken.clone(),
+                    modified_ms: item_b.modified_ms,
+                    exif_checked: true,
+                    rotation: 0,
+                    flip_h: false,
+                    flip_v: false,
+                },
+            }],
+            false,
+        )
+        .unwrap();
+
+        let parent_reopened = scan_single_directory_internal(&parent_str, true, false, None, 0).unwrap();
+        let reopened_b = parent_reopened.iter().find(|i| i.base_name == "B_001").unwrap();
+        assert_eq!(reopened_b.status, "reject");
+        assert_eq!(reopened_b.rating, 2);
+        assert_eq!(reopened_b.color_label, "red");
+        assert_eq!(reopened_b.tags, vec!["虚焦".to_string()]);
+        assert_eq!(reopened_b.description, "from child");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     fn find_all_embedded_jpegs(data: &[u8]) -> Vec<&[u8]> {
         let mut list = Vec::new();
         let mut i = 0;
@@ -2675,5 +4607,171 @@ mod tests {
             }
         }
         list
+    }
+
+    #[test]
+    fn test_raw_outer_exif_orientation_fixes_thumb_and_preview() {
+        let base = std::env::temp_dir().join(format!(
+            "image_select_test_raw_orient_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Construct a 640x320 landscape embedded JPEG (>30KB so embedded extractor picks it) without EXIF orientation
+        let landscape_img = image::RgbImage::from_fn(640, 320, |x, y| {
+            let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263));
+            h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+            let r = (h & 0xFF) as u8;
+            let g = ((h >> 8) & 0xFF) as u8;
+            let b = ((h >> 16) & 0xFF) as u8;
+            image::Rgb([r, g, b])
+        });
+        let mut embedded_jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(landscape_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut embedded_jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert!(embedded_jpeg.len() >= 30_000, "embedded len={}", embedded_jpeg.len());
+
+        // Wrap in minimal little-endian TIFF container (.arw) with IFD0 Orientation = 6 (CW 90 deg portrait)
+        let mut arw_bytes = Vec::new();
+        arw_bytes.extend_from_slice(b"II");
+        arw_bytes.extend_from_slice(&42u16.to_le_bytes());
+        arw_bytes.extend_from_slice(&8u32.to_le_bytes());
+        arw_bytes.extend_from_slice(&1u16.to_le_bytes()); // IFD0 entry count = 1
+        arw_bytes.extend_from_slice(&0x0112u16.to_le_bytes()); // Tag: Orientation
+        arw_bytes.extend_from_slice(&3u16.to_le_bytes()); // Type: SHORT
+        arw_bytes.extend_from_slice(&1u32.to_le_bytes()); // Count: 1
+        arw_bytes.extend_from_slice(&6u16.to_le_bytes()); // Value: 6 (Rotate 90 CW)
+        arw_bytes.extend_from_slice(&0u16.to_le_bytes()); // padding
+        arw_bytes.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        arw_bytes.extend_from_slice(&embedded_jpeg);
+
+        let raw_path = base.join("DSC_PORTRAIT.ARW");
+        fs::write(&raw_path, &arw_bytes).unwrap();
+        let raw_str = raw_path.to_string_lossy().to_string();
+
+        assert_eq!(media::read_exif_orientation_from_path(&raw_path), Some(6));
+
+        let preview_file = ensure_raw_preview_sync(&raw_str).unwrap();
+        let preview_dims = image::image_dimensions(&preview_file).unwrap();
+        assert!(
+            preview_dims.1 > preview_dims.0,
+            "expected portrait RAW preview, got {}x{}",
+            preview_dims.0,
+            preview_dims.1
+        );
+
+        let thumb_file = ensure_thumbnail_sync(&raw_str, true, false).unwrap();
+        let thumb_dims = image::image_dimensions(&thumb_file).unwrap();
+        assert!(
+            thumb_dims.1 > thumb_dims.0,
+            "expected portrait RAW thumb, got {}x{}",
+            thumb_dims.0,
+            thumb_dims.1
+        );
+
+        let _ = fs::remove_file(&preview_file);
+        let _ = fs::remove_file(&thumb_file);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_rotation_flip_persists_in_db() {
+        let base = std::env::temp_dir().join(format!(
+            "image_select_test_rot_flip_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let img = image::RgbImage::from_fn(120, 80, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 128])
+        });
+        let jpg_path = base.join("SHOT_001.JPG");
+        img.save(&jpg_path).unwrap();
+
+        let base_str = base.to_string_lossy().to_string();
+        let items = scan_single_directory_internal(&base_str, false, false, None, 0).unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert_eq!(item.rotation, 0);
+        assert!(!item.flip_h);
+        assert!(!item.flip_v);
+
+        save_item_changes_sync(
+            Some(&base_str),
+            &[ScopedItemChange {
+                root_dir: base_str.clone(),
+                change: db::ItemChange {
+                    id: item.id.clone(),
+                    dir_path: item.dir_path.clone(),
+                    base_name: item.base_name.clone(),
+                    media_type: item.media_type.clone(),
+                    jpg_path: item.jpg_path.clone(),
+                    raw_path: item.raw_path.clone(),
+                    video_path: item.video_path.clone(),
+                    status: "keep".to_string(),
+                    rating: 4,
+                    color_label: "blue".to_string(),
+                    tags: vec!["竖拍".to_string()],
+                    description: "rot90".to_string(),
+                    camera: item.camera.clone(),
+                    lens: item.lens.clone(),
+                    focal_length: item.focal_length.clone(),
+                    date_taken: item.date_taken.clone(),
+                    modified_ms: item.modified_ms,
+                    exif_checked: true,
+                    rotation: 90,
+                    flip_h: true,
+                    flip_v: false,
+                },
+            }],
+            false,
+        )
+        .unwrap();
+
+        let reloaded = scan_single_directory_internal(&base_str, false, false, None, 0).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].rotation, 90);
+        assert!(reloaded[0].flip_h);
+        assert!(!reloaded[0].flip_v);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_video_first_frame_and_hover_proxy() {
+        let base = std::env::temp_dir().join(format!(
+            "image_select_test_video_hover_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let src_mp4 = base.join("CLIP_001.MP4");
+        video_ai::win_mf::synth_test_h264_mp4(&src_mp4, 640, 360, 4).unwrap();
+        let src_str = src_mp4.to_string_lossy().to_string();
+
+        let thumb_file = ensure_thumbnail_sync(&src_str, false, true).unwrap();
+        let thumb_dims = image::image_dimensions(&thumb_file).unwrap();
+        assert!(thumb_dims.0 > 0 && thumb_dims.1 > 0);
+
+        let first_frame = video_ai::extract_video_first_frame_jpeg(&src_mp4, 480).unwrap();
+        assert!(first_frame.starts_with(&[0xFF, 0xD8]));
+
+        let hover_mp4 = base.join("hover_preview.mp4");
+        let generated = video_ai::generate_hover_video_proxy(&src_mp4, &hover_mp4).unwrap();
+        assert!(generated.exists());
+        let probed = video_ai::probe_video_item(&generated);
+        assert!(probed.width.unwrap_or(0) > 0);
+        assert!(probed.height.unwrap_or(0) > 0);
+
+        let _ = fs::remove_file(&thumb_file);
+        let _ = fs::remove_dir_all(&base);
     }
 }

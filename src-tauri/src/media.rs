@@ -122,26 +122,44 @@ pub fn read_exif_header_fast(path_str: &str) -> ExifInfo {
     extract_exif_core(Path::new(path_str), false)
 }
 
+pub fn apply_orientation_code(
+    img: image::DynamicImage,
+    orientation: u32,
+) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+pub fn read_exif_orientation_from_bytes(bytes: &[u8]) -> Option<u32> {
+    let mut cursor = Cursor::new(bytes);
+    let ex = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let field = ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    field.value.get_uint(0)
+}
+
+pub fn read_exif_orientation_from_path(path: &Path) -> Option<u32> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let ex = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let field = ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    field.value.get_uint(0)
+}
+
 pub fn apply_exif_orientation(
     img: image::DynamicImage,
     bytes: &[u8],
 ) -> image::DynamicImage {
-    let mut cursor = Cursor::new(bytes);
-    let Ok(ex) = exif::Reader::new().read_from_container(&mut cursor) else {
-        return img;
-    };
-    let Some(field) = ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY) else {
-        return img;
-    };
-    match field.value.get_uint(0) {
-        Some(2) => img.fliph(),
-        Some(3) => img.rotate180(),
-        Some(4) => img.flipv(),
-        Some(5) => img.rotate90().fliph(),
-        Some(6) => img.rotate90(),
-        Some(7) => img.rotate270().fliph(),
-        Some(8) => img.rotate270(),
-        _ => img,
+    match read_exif_orientation_from_bytes(bytes) {
+        Some(orient) => apply_orientation_code(img, orient),
+        None => img,
     }
 }
 

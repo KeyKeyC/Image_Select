@@ -27,6 +27,15 @@ pub struct VideoProbeItem {
     pub file_size: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct VideoMetadata {
+    pub camera: Option<String>,
+    pub date_taken: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_secs: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiVideoEnvSummary {
     pub has_ffmpeg: bool,
@@ -518,6 +527,595 @@ pub fn probe_video_item(path: &Path) -> VideoProbeItem {
     }
 }
 
+fn civil_from_days(days_since_unix: i64) -> (i32, u32, u32) {
+    let z = days_since_unix + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn format_unix_secs_utc(unix_secs: i64) -> Option<String> {
+    // Filter out clearly unset/dummy QuickTime epoch (e.g. 1904/1970) or far-future garbage
+    if !(631_152_000..=4_102_444_800).contains(&unix_secs) {
+        return None;
+    }
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    Some(format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hour, min, sec))
+}
+
+#[cfg(target_os = "windows")]
+fn unix_utc_to_local_secs(unix_secs: i64) -> i64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    const EPOCH_DIFF_SECS: i128 = 11_644_473_600;
+    let ft_ticks = ((unix_secs as i128) + EPOCH_DIFF_SECS) * 10_000_000;
+    if ft_ticks <= 0 || ft_ticks > (u64::MAX as i128) {
+        return unix_secs;
+    }
+    let utc_ft = FILETIME {
+        dwLowDateTime: (ft_ticks as u64) as u32,
+        dwHighDateTime: ((ft_ticks as u64) >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&utc_ft, &mut local_ft).is_ok() {
+            let local_ticks = ((local_ft.dwHighDateTime as u64) << 32) | (local_ft.dwLowDateTime as u64);
+            return ((local_ticks / 10_000_000) as i64) - (EPOCH_DIFF_SECS as i64);
+        }
+    }
+    unix_secs
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unix_utc_to_local_secs(unix_secs: i64) -> i64 {
+    unix_secs
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m64 = m as u64;
+    let doy = (153 * (if m64 > 2 { m64 - 3 } else { m64 + 9 }) + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn format_video_iso_timestamp(raw: &str, tz_hint_z_means_utc: bool) -> Option<String> {
+    let s = raw.trim().trim_matches('"').trim_end_matches('\0');
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let y: i32 = s.get(0..4)?.parse().ok()?;
+    let sep1 = bytes.get(4).copied()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let sep2 = bytes.get(7).copied()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !matches!(sep1, b'-' | b':') || !matches!(sep2, b'-' | b':') {
+        return None;
+    }
+    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    if !(0..=23).contains(&h) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) {
+        return None;
+    }
+    let tail = s.get(19..).unwrap_or("");
+    if tz_hint_z_means_utc && (tail.ends_with('Z') || tail.ends_with('z')) {
+        let unix_utc = days_from_civil(y, m, d) * 86_400 + h * 3600 + min * 60 + sec;
+        return format_unix_secs_utc(unix_utc_to_local_secs(unix_utc));
+    }
+    Some(format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, h, min, sec))
+}
+
+fn is_software_encoder_name(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.len() < 2 {
+        return true;
+    }
+    const SW_PREFIXES: &[&str] = &[
+        "lavf", "ffmpeg", "handbrake", "x264", "x265", "adobe", "premiere", "davinci",
+        "capcut", "jianying", "isomedia", "google", "gstreamer", "libx", "obs ", "avid",
+        "final cut", "imovie", "quicktime", "voukoder", "media foundation", "mf ",
+    ];
+    SW_PREFIXES.iter().any(|p| lower.contains(p))
+}
+
+fn normalize_video_device_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .trim_matches(|c: char| c == '\0' || c == '"' || c.is_whitespace())
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.len() < 2 || is_software_encoder_name(&cleaned) {
+        return None;
+    }
+    let normalized = match cleaned.as_str() {
+        "DJIAction2" => "DJI Action 2".to_string(),
+        "DJIAction3" => "DJI Action 3".to_string(),
+        "DJIAction4" => "DJI Action 4".to_string(),
+        "DJIAction5Pro" => "DJI Action 5 Pro".to_string(),
+        _ => cleaned,
+    };
+    Some(normalized)
+}
+
+fn combine_make_model(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    let mk = make.and_then(normalize_video_device_label);
+    let md = model.and_then(normalize_video_device_label);
+    match (mk, md) {
+        (Some(a), Some(b)) => {
+            if b.to_ascii_lowercase().starts_with(&a.to_ascii_lowercase()) {
+                Some(b)
+            } else {
+                Some(format!("{} {}", a, b))
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn extract_xml_attr(slice: &str, key: &str) -> Option<String> {
+    let needle = format!("{}=\"", key);
+    let idx = slice.find(&needle)?;
+    let rest = &slice[idx + needle.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn scan_sony_xml_and_device_hints(bytes: &[u8], meta: &mut VideoMetadata) {
+    let text = String::from_utf8_lossy(bytes);
+    if meta.date_taken.is_none() {
+        if let Some(val) = extract_xml_attr(&text, "CreationDate value")
+            .or_else(|| {
+                text.find("<CreationDate").and_then(|pos| {
+                    let sub = &text[pos..text.len().min(pos + 160)];
+                    extract_xml_attr(sub, "value")
+                })
+            })
+        {
+            if let Some(dt) = format_video_iso_timestamp(&val, false) {
+                meta.date_taken = Some(dt);
+            }
+        }
+    }
+    if meta.camera.is_none() {
+        if let Some(pos) = text.find("<Device ") {
+            let sub = &text[pos..text.len().min(pos + 256)];
+            let mfr = extract_xml_attr(sub, "manufacturer");
+            let model = extract_xml_attr(sub, "modelName");
+            if let Some(cam) = combine_make_model(mfr.as_deref(), model.as_deref()) {
+                meta.camera = Some(cam);
+                return;
+            }
+        }
+        for prefix in [
+            "Canon EOS ",
+            "Canon PowerShot ",
+            "NIKON Z ",
+            "NIKON D",
+            "FUJIFILM X-",
+            "FUJIFILM GFX",
+            "GoPro HERO",
+            "Insta360 ",
+            "DJI Osmo",
+            "DJI Action",
+            "DJI Pocket",
+            "DJI Mavic",
+            "DJI Mini",
+            "DJI Air",
+            "DJI Avata",
+        ] {
+            if let Some(pos) = text.find(prefix) {
+                let raw_end = text[pos..text.len().min(pos + 48)]
+                    .find(|c: char| c == '\0' || c.is_control() || c == '<' || c == '"')
+                    .unwrap_or(text.len().min(pos + 48) - pos);
+                let cand = text[pos..pos + raw_end].trim();
+                if let Some(cam) = normalize_video_device_label(cand) {
+                    meta.camera = Some(cam);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn decode_qt_data_payload(atom: &[u8]) -> Option<String> {
+    // QuickTime `data` atom: 4-byte size + "data" + 4-byte type + 4-byte locale + UTF-8/UTF-16 bytes
+    if atom.len() < 16 || &atom[4..8] != b"data" {
+        return None;
+    }
+    let val = &atom[16..];
+    let s = String::from_utf8_lossy(val).trim_end_matches('\0').trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn parse_qt_ilst(buf: &[u8], keys: &[String], make: &mut Option<String>, model: &mut Option<String>, tool: &mut Option<String>, iso_date: &mut Option<String>) {
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        let size = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if size < 8 || off + size > buf.len() {
+            break;
+        }
+        let kind = &buf[off + 4..off + 8];
+        let body = &buf[off + 8..off + size];
+        let val = if body.len() >= 16 && &body[4..8] == b"data" {
+            decode_qt_data_payload(body)
+        } else {
+            // Classic udta string: 2-byte len + 2-byte lang + string
+            if body.len() >= 4 {
+                let slen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                body.get(4..4 + slen).map(|s| String::from_utf8_lossy(s).trim().to_string())
+            } else {
+                None
+            }
+        };
+
+        if let Some(v) = val {
+            let idx_1based = u32::from_be_bytes([kind[0], kind[1], kind[2], kind[3]]) as usize;
+            if idx_1based >= 1 && idx_1based <= keys.len() {
+                let key_name = keys[idx_1based - 1].to_ascii_lowercase();
+                if key_name == "com.apple.quicktime.make" && make.is_none() {
+                    *make = Some(v);
+                } else if key_name == "com.apple.quicktime.model" && model.is_none() {
+                    *model = Some(v);
+                } else if key_name == "com.apple.quicktime.creationdate" && iso_date.is_none() {
+                    *iso_date = Some(v);
+                }
+            } else if kind == b"\xA9mak" && make.is_none() {
+                *make = Some(v);
+            } else if kind == b"\xA9mod" && model.is_none() {
+                *model = Some(v);
+            } else if kind == b"\xA9too" && tool.is_none() {
+                *tool = Some(v);
+            } else if kind == b"\xA9day" && iso_date.is_none() {
+                *iso_date = Some(v);
+            }
+        }
+        off += size;
+    }
+}
+
+fn parse_mp4_metadata_container(
+    buf: &[u8],
+    meta: &mut VideoMetadata,
+    mvhd_qt_secs: &mut Option<u64>,
+    make: &mut Option<String>,
+    model: &mut Option<String>,
+    tool: &mut Option<String>,
+    iso_date: &mut Option<String>,
+    keys: &mut Vec<String>,
+) {
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        let size32 = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        let kind = &buf[off + 4..off + 8];
+        let (hdr_len, box_len) = if size32 == 0 {
+            (8, buf.len() - off)
+        } else if size32 == 1 {
+            if off + 16 > buf.len() {
+                break;
+            }
+            let sz64 = u64::from_be_bytes([
+                buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11],
+                buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15],
+            ]);
+            (16, (sz64 as usize).min(buf.len() - off))
+        } else {
+            (8, size32)
+        };
+        if box_len < hdr_len || off + box_len > buf.len() {
+            break;
+        }
+        let body = &buf[off + hdr_len..off + box_len];
+        match kind {
+            b"mvhd" if body.len() >= 20 => {
+                let version = body[0];
+                if version == 0 && body.len() >= 20 {
+                    let ctime = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as u64;
+                    let timescale = u32::from_be_bytes([body[12], body[13], body[14], body[15]]);
+                    let units = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+                    if ctime > 0 && mvhd_qt_secs.is_none() {
+                        *mvhd_qt_secs = Some(ctime);
+                    }
+                    if timescale > 0 && meta.duration_secs.is_none() {
+                        meta.duration_secs = Some(units as f64 / timescale as f64);
+                    }
+                } else if version == 1 && body.len() >= 32 {
+                    let ctime = u64::from_be_bytes([
+                        body[4], body[5], body[6], body[7],
+                        body[8], body[9], body[10], body[11],
+                    ]);
+                    let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+                    let units = u64::from_be_bytes([
+                        body[24], body[25], body[26], body[27],
+                        body[28], body[29], body[30], body[31],
+                    ]);
+                    if ctime > 0 && mvhd_qt_secs.is_none() {
+                        *mvhd_qt_secs = Some(ctime);
+                    }
+                    if timescale > 0 && meta.duration_secs.is_none() {
+                        meta.duration_secs = Some(units as f64 / timescale as f64);
+                    }
+                }
+            }
+            b"tkhd" if body.len() >= 84 => {
+                let version = body[0];
+                let dim_off = if version == 1 { 88 } else { 76 };
+                if body.len() >= dim_off + 8 {
+                    let w = u32::from_be_bytes([body[dim_off], body[dim_off + 1], body[dim_off + 2], body[dim_off + 3]]) >> 16;
+                    let h = u32::from_be_bytes([body[dim_off + 4], body[dim_off + 5], body[dim_off + 6], body[dim_off + 7]]) >> 16;
+                    if w > 0 && h > 0 && meta.width.is_none() {
+                        meta.width = Some(w);
+                        meta.height = Some(h);
+                    }
+                }
+            }
+            b"trak" | b"udta" => {
+                parse_mp4_metadata_container(body, meta, mvhd_qt_secs, make, model, tool, iso_date, keys);
+            }
+            b"meta" => {
+                // ISOBMFF FullBox meta has 4 version/flags bytes if child isn't immediate sub-box
+                let sub = if body.len() >= 12 && !matches!(&body[4..8], b"hdlr" | b"keys" | b"ilst") {
+                    &body[4..]
+                } else {
+                    body
+                };
+                parse_mp4_metadata_container(sub, meta, mvhd_qt_secs, make, model, tool, iso_date, keys);
+            }
+            b"keys" if body.len() >= 8 => {
+                let entry_count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
+                let mut kpos = 8usize;
+                keys.clear();
+                for _ in 0..entry_count.min(256) {
+                    if kpos + 8 > body.len() {
+                        break;
+                    }
+                    let ks = u32::from_be_bytes([body[kpos], body[kpos + 1], body[kpos + 2], body[kpos + 3]]) as usize;
+                    if ks < 8 || kpos + ks > body.len() {
+                        break;
+                    }
+                    keys.push(String::from_utf8_lossy(&body[kpos + 8..kpos + ks]).to_string());
+                    kpos += ks;
+                }
+            }
+            b"ilst" => parse_qt_ilst(body, keys, make, model, tool, iso_date),
+            b"\xA9mak" | b"\xA9mod" | b"\xA9too" | b"\xA9day" => {
+                parse_qt_ilst(&buf[off..off + box_len], keys, make, model, tool, iso_date);
+            }
+            _ => {}
+        }
+        off += box_len;
+    }
+}
+
+/// Fast pure-Rust extraction of shooting date_taken & camera device for MP4/MOV/Sony/DJI/Canon videos.
+pub fn read_video_metadata_fast(path: &Path) -> VideoMetadata {
+    let mut meta = VideoMetadata::default();
+    let Ok(mut file) = fs::File::open(path) else {
+        return meta;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return meta;
+    };
+
+    let mut is_canon_local_mvhd = false;
+    let mut mvhd_qt_secs: Option<u64> = None;
+    let mut make: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut tool: Option<String> = None;
+    let mut iso_date: Option<String> = None;
+    let mut keys: Vec<String> = Vec::new();
+    let mut moov_bytes: Option<Vec<u8>> = None;
+
+    let mut pos = 0u64;
+    let mut box_iters = 0usize;
+    while pos + 8 <= file_len && box_iters < 256 {
+        box_iters += 1;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = &hdr[4..8];
+        let (header_len, box_size) = if size32 == 1 {
+            if pos + 16 > file_len {
+                break;
+            }
+            let mut ext_buf = [0u8; 8];
+            if file.read_exact(&mut ext_buf).is_err() {
+                break;
+            }
+            (16u64, u64::from_be_bytes(ext_buf))
+        } else if size32 == 0 {
+            (8u64, file_len.saturating_sub(pos))
+        } else {
+            (8u64, size32)
+        };
+        if box_size < header_len || pos + box_size > file_len {
+            break;
+        }
+
+        if box_type == b"ftyp" {
+            let plen = (box_size - header_len).min(256) as usize;
+            let mut payload = vec![0u8; plen];
+            if file.read_exact(&mut payload).is_ok() {
+                let s = String::from_utf8_lossy(&payload);
+                if s.contains("CAEP") || s.contains("CNTH") || s.contains("CNFV") {
+                    is_canon_local_mvhd = true;
+                }
+            }
+        } else if box_type == b"moov" {
+            let plen = (box_size - header_len).min(8 * 1024 * 1024) as usize;
+            let mut payload = vec![0u8; plen];
+            if file.read_exact(&mut payload).is_ok() {
+                parse_mp4_metadata_container(
+                    &payload,
+                    &mut meta,
+                    &mut mvhd_qt_secs,
+                    &mut make,
+                    &mut model,
+                    &mut tool,
+                    &mut iso_date,
+                    &mut keys,
+                );
+                moov_bytes = Some(payload);
+            }
+        } else if box_type == b"uuid" || box_type == b"meta" {
+            let plen = (box_size - header_len).min(256 * 1024) as usize;
+            let mut payload = vec![0u8; plen];
+            if file.read_exact(&mut payload).is_ok() {
+                scan_sony_xml_and_device_hints(&payload, &mut meta);
+            }
+        }
+
+        pos = pos.saturating_add(box_size);
+    }
+
+    if let Some(ref mb) = moov_bytes {
+        scan_sony_xml_and_device_hints(mb, &mut meta);
+    }
+    if (meta.camera.is_none() || meta.date_taken.is_none()) && file_len > 0 {
+        let tail_len = file_len.min(256 * 1024) as usize;
+        if file.seek(SeekFrom::Start(file_len - tail_len as u64)).is_ok() {
+            let mut tail = vec![0u8; tail_len];
+            if file.read_exact(&mut tail).is_ok() {
+                scan_sony_xml_and_device_hints(&tail, &mut meta);
+            }
+        }
+    }
+
+    if meta.camera.is_none() {
+        meta.camera = combine_make_model(make.as_deref(), model.as_deref())
+            .or_else(|| tool.as_deref().and_then(normalize_video_device_label));
+    }
+    if meta.date_taken.is_none() {
+        if let Some(ref raw_iso) = iso_date {
+            meta.date_taken = format_video_iso_timestamp(raw_iso, true);
+        }
+    }
+    if meta.date_taken.is_none() {
+        if let Some(qt_secs) = mvhd_qt_secs {
+            const QT_TO_UNIX: i64 = 2_082_844_800;
+            if let Some(unix_secs) = (qt_secs as i64).checked_sub(QT_TO_UNIX) {
+                let effective_secs = if is_canon_local_mvhd {
+                    unix_secs
+                } else {
+                    unix_utc_to_local_secs(unix_secs)
+                };
+                meta.date_taken = format_unix_secs_utc(effective_secs);
+            }
+        }
+    }
+
+    meta
+}
+
+/// Complete video metadata reader with `ffprobe` fallback for non-MP4 formats (MKV/AVI/MTS/WMV).
+pub fn read_video_metadata_full(path: &Path) -> VideoMetadata {
+    let mut meta = read_video_metadata_fast(path);
+    if meta.camera.is_some()
+        && meta.date_taken.is_some()
+        && meta.width.is_some()
+        && meta.height.is_some()
+    {
+        return meta;
+    }
+
+    let Some(ffprobe) = find_tool_executable("ffprobe") else {
+        return meta;
+    };
+    let Ok(output) = silent_command(&ffprobe)
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_entries",
+            "format=duration:format_tags:stream=width,height",
+            "-select_streams",
+            "v:0",
+        ])
+        .arg(path)
+        .output()
+    else {
+        return meta;
+    };
+    if !output.status.success() {
+        return meta;
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return meta;
+    };
+
+    if meta.duration_secs.is_none() {
+        meta.duration_secs = json
+            .get("format")
+            .and_then(|f| f.get("duration"))
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+    }
+    if meta.width.is_none() || meta.height.is_none() {
+        if let Some(s0) = json.get("streams").and_then(|s| s.as_array()).and_then(|a| a.first()) {
+            meta.width = s0.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+            meta.height = s0.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+        }
+    }
+    if let Some(tags) = json.get("format").and_then(|f| f.get("tags")).and_then(|t| t.as_object()) {
+        let find_tag = |keys: &[&str]| -> Option<String> {
+            for target in keys {
+                for (k, v) in tags {
+                    if k.eq_ignore_ascii_case(target) {
+                        if let Some(s) = v.as_str() {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if meta.date_taken.is_none() {
+            if let Some(raw_dt) = find_tag(&[
+                "com.apple.quicktime.creationdate",
+                "creation_time",
+                "date",
+            ]) {
+                meta.date_taken = format_video_iso_timestamp(&raw_dt, true);
+            }
+        }
+        if meta.camera.is_none() {
+            let mk = find_tag(&["com.apple.quicktime.make", "make"]);
+            let md = find_tag(&["com.apple.quicktime.model", "model", "device"]);
+            let enc = find_tag(&["encoder"]);
+            meta.camera = combine_make_model(mk.as_deref(), md.as_deref())
+                .or_else(|| enc.as_deref().and_then(normalize_video_device_label));
+        }
+    }
+
+    meta
+}
+
 #[tauri::command]
 pub async fn probe_ai_video_env(paths: Vec<String>) -> Result<AiVideoEnvSummary, String> {
     tokio::task::spawn_blocking(move || {
@@ -787,6 +1385,164 @@ pub fn prepare_gemini_video_proxy(
     Err("未能生成低清压缩代理视频（无 ffmpeg 且系统解码器暂不支持该编码）".to_string())
 }
 
+/// Extract attached cover picture (if any) or first decoded video frame as JPEG bytes.
+pub fn extract_video_first_frame_jpeg(video_path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    let target = max_dim.clamp(256, 1536);
+    if let Some(ffmpeg) = find_tool_executable("ffmpeg") {
+        let scale_filter = format!(
+            "scale=w={}:h={}:force_original_aspect_ratio=decrease",
+            target, target
+        );
+        // 1. Prefer attached cover art stream if present in container
+        if let Ok(output) = silent_command(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(video_path)
+            .args([
+                "-map",
+                "0:v:m:attached_pic",
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale_filter,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "pipe:1",
+            ])
+            .output()
+        {
+            if output.status.success() && output.stdout.starts_with(&[0xFF, 0xD8]) {
+                return Ok(output.stdout);
+            }
+        }
+
+        // 2. Decode first frame (ss=00:00:00), fallback to 00:00:01
+        for ss in ["00:00:00", "00:00:01"] {
+            if let Ok(output) = silent_command(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-ss", ss, "-i"])
+                .arg(video_path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &scale_filter,
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-q:v",
+                    "4",
+                    "pipe:1",
+                ])
+                .output()
+            {
+                if output.status.success() && output.stdout.starts_with(&[0xFF, 0xD8]) {
+                    return Ok(output.stdout);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(mf_frames) = win_mf::extract_keyframes_mf(video_path, &[0.0], target) {
+            if let Some((_, jpg)) = mf_frames.into_iter().next() {
+                if jpg.starts_with(&[0xFF, 0xD8]) {
+                    return Ok(jpg);
+                }
+            }
+        }
+    }
+
+    Err("无法提取视频首帧画面".to_string())
+}
+
+/// Generate and atomically cache a low-bitrate H.264 MP4 preview (360p, <=12s, muted) for instant hover playback.
+pub fn generate_hover_video_proxy(video_path: &Path, dest_mp4: &Path) -> Result<PathBuf, String> {
+    if dest_mp4.is_file() {
+        return Ok(dest_mp4.to_path_buf());
+    }
+    let probed = probe_video_item(video_path);
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let already_compact = matches!(ext.as_str(), "mp4" | "webm" | "m4v")
+        && probed.file_size > 0
+        && probed.file_size <= 8 * 1024 * 1024
+        && probed.height.map(|h| h <= 540).unwrap_or(false);
+    if already_compact {
+        return Ok(video_path.to_path_buf());
+    }
+
+    if let Some(parent) = dest_mp4.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_mp4 = dest_mp4.with_extension(format!(
+        "tmp_{}_{}.mp4",
+        std::process::id(),
+        PROXY_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _cleanup = TempFileGuard(tmp_mp4.clone());
+
+    if let Some(ffmpeg) = find_tool_executable("ffmpeg") {
+        let status = silent_command(&ffmpeg)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(video_path)
+            .args([
+                "-t",
+                "12",
+                "-vf",
+                "scale=-2:'min(360,ih)'",
+                "-r",
+                "15",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "32",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_mp4)
+            .status();
+        if status.map(|s| s.success()).unwrap_or(false)
+            && tmp_mp4
+                .metadata()
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        {
+            if fs::rename(&tmp_mp4, dest_mp4).is_ok() {
+                return Ok(dest_mp4.to_path_buf());
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if win_mf::transcode_hover_mp4_mf(video_path, &tmp_mp4, 360).is_ok()
+            && tmp_mp4
+                .metadata()
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        {
+            if fs::rename(&tmp_mp4, dest_mp4).is_ok() {
+                return Ok(dest_mp4.to_path_buf());
+            }
+        }
+    }
+
+    Ok(video_path.to_path_buf())
+}
+
 struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -795,7 +1551,7 @@ impl Drop for TempFileGuard {
 }
 
 #[cfg(target_os = "windows")]
-mod win_mf {
+pub(crate) mod win_mf {
     use super::{format_timestamp_mmss, resize_and_encode_rgb_jpeg};
     use image::imageops::FilterType;
     use image::RgbImage;
@@ -1064,6 +1820,7 @@ mod win_mf {
         out_w: u32,
         out_h: u32,
         bitrate: u32,
+        fps: u32,
     ) -> Result<(IMFSinkWriter, u32), String> {
         let out_size_packed = ((out_w as u64) << 32) | (out_h as u64);
         let mut writer_attrs: Option<IMFAttributes> = None;
@@ -1077,7 +1834,7 @@ mod win_mf {
             MFCreateSinkWriterFromURL(PCWSTR(out_wstr.as_ptr()), None, &writer_attrs)
                 .map_err(|e| format!("创建 MP4 编码器失败: {}", e))?;
 
-        let fps_packed = (2u64 << 32) | 1u64;
+        let fps_packed = ((fps.max(1) as u64) << 32) | 1u64;
         let par_packed = (1u64 << 32) | 1u64;
 
         let out_type = MFCreateMediaType().map_err(|e| e.to_string())?;
@@ -1181,10 +1938,13 @@ mod win_mf {
         Ok(())
     }
 
-    pub fn transcode_proxy_mp4_mf(
+    fn transcode_mp4_mf_inner(
         input_path: &Path,
         out_path: &Path,
         target_height: u32,
+        fps: u32,
+        max_duration_secs: f64,
+        bitrate_override: Option<u32>,
     ) -> Result<(), String> {
         let _session = MfSession::enter()?;
         let (reader, in_w, in_h, in_stride, dur_secs) = open_rgb32_reader(input_path)?;
@@ -1193,28 +1953,32 @@ mod win_mf {
         let out_h = (out_h_raw / 2) * 2;
         let out_w_raw = ((in_w as f64) * (out_h as f64 / in_h as f64)).round() as u32;
         let out_w = ((out_w_raw.max(160)) / 2) * 2;
-        let bitrate = match out_h {
+        let bitrate = bitrate_override.unwrap_or_else(|| match out_h {
             0..=400 => 320_000,
             401..=560 => 520_000,
             _ => 900_000,
-        };
+        });
+
+        let eff_fps = fps.max(1);
+        let step_secs = 1.0 / (eff_fps as f64);
+        let frame_dur_hns: i64 = (10_000_000i64 / (eff_fps as i64)).max(100_000);
+        let clipped_dur = dur_secs.max(0.5).min(max_duration_secs);
+        let max_frames = ((max_duration_secs * (eff_fps as f64)).ceil() as usize).max(1);
+        let est_frames = ((clipped_dur * (eff_fps as f64)).ceil() as usize).clamp(1, max_frames);
 
         unsafe {
-            let (writer, stream_idx) = setup_h264_sink_writer(out_path, out_w, out_h, bitrate)?;
+            let (writer, stream_idx) =
+                setup_h264_sink_writer(out_path, out_w, out_h, bitrate, eff_fps)?;
 
-            // Sample at 2 FPS via seeking for fast, tiny proxy output (cap 180 frames = 90s clip)
-            let max_frames = 180usize;
-            let est_frames = ((dur_secs.max(0.5) * 2.0).ceil() as usize).clamp(1, max_frames);
-            let frame_dur_hns: i64 = 5_000_000; // 0.5s
             let mut written_frames = 0usize;
 
             for i in 0..est_frames {
                 let ts_secs = if est_frames == 1 {
                     0.0
                 } else {
-                    (i as f64) * 0.5
+                    (i as f64) * step_secs
                 };
-                if ts_secs > dur_secs {
+                if ts_secs > clipped_dur {
                     break;
                 }
                 let seek_hns = (ts_secs * 10_000_000.0).round() as i64;
@@ -1254,8 +2018,24 @@ mod win_mf {
         }
     }
 
+    pub fn transcode_proxy_mp4_mf(
+        input_path: &Path,
+        out_path: &Path,
+        target_height: u32,
+    ) -> Result<(), String> {
+        transcode_mp4_mf_inner(input_path, out_path, target_height, 2, 90.0, None)
+    }
+
+    pub fn transcode_hover_mp4_mf(
+        input_path: &Path,
+        out_path: &Path,
+        target_height: u32,
+    ) -> Result<(), String> {
+        transcode_mp4_mf_inner(input_path, out_path, target_height, 8, 12.0, Some(300_000))
+    }
+
     #[cfg(test)]
-    pub(super) fn synth_test_h264_mp4(
+    pub(crate) fn synth_test_h264_mp4(
         out_path: &Path,
         w: u32,
         h: u32,
@@ -1263,7 +2043,7 @@ mod win_mf {
     ) -> Result<(), String> {
         let _session = MfSession::enter()?;
         unsafe {
-            let (writer, stream_idx) = setup_h264_sink_writer(out_path, w, h, 800_000)?;
+            let (writer, stream_idx) = setup_h264_sink_writer(out_path, w, h, 800_000, 2)?;
             let frame_dur_hns: i64 = 5_000_000;
             for idx in 0..frame_count {
                 let img = RgbImage::from_fn(w, h, |x, y| {
@@ -1404,5 +2184,59 @@ mod tests {
 
         let _ = fs::remove_file(&src_mp4);
         let _ = fs::remove_file(&proxy_tmp);
+    }
+
+    #[test]
+    fn test_read_video_metadata_fast_sony_xml_and_mvhd() {
+        let mut mvhd_body = vec![0u8; 100];
+        // QuickTime creation_time = 2024-05-22 14:25:31 UTC => Unix 1716387931 + 2082844800 = 3799232731
+        let qt_ctime: u32 = 3_799_232_731;
+        mvhd_body[4..8].copy_from_slice(&qt_ctime.to_be_bytes());
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_body[16..20].copy_from_slice(&12_000u32.to_be_bytes());
+
+        let mut tkhd_body = vec![0u8; 84];
+        tkhd_body[76..80].copy_from_slice(&(3840u32 << 16).to_be_bytes());
+        tkhd_body[80..84].copy_from_slice(&(2160u32 << 16).to_be_bytes());
+
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&((8 + tkhd_body.len()) as u32).to_be_bytes());
+        trak.extend_from_slice(b"tkhd");
+        trak.extend_from_slice(&tkhd_body);
+
+        let mut moov_inner = Vec::new();
+        moov_inner.extend_from_slice(&((8 + mvhd_body.len()) as u32).to_be_bytes());
+        moov_inner.extend_from_slice(b"mvhd");
+        moov_inner.extend_from_slice(&mvhd_body);
+        moov_inner.extend_from_slice(&((8 + trak.len()) as u32).to_be_bytes());
+        moov_inner.extend_from_slice(b"trak");
+        moov_inner.extend_from_slice(&trak);
+
+        let xml_tail = br#"<NonRealTimeMeta><CreationDate value="2024-10-31T17:39:31+08:00"/><Device manufacturer="Sony" modelName="ILME-FX3"/></NonRealTimeMeta>"#;
+        let mut uuid_box = Vec::new();
+        uuid_box.extend_from_slice(&((8 + xml_tail.len()) as u32).to_be_bytes());
+        uuid_box.extend_from_slice(b"uuid");
+        uuid_box.extend_from_slice(xml_tail);
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(b"XAVCmp42");
+        mp4.extend_from_slice(&((8 + moov_inner.len()) as u32).to_be_bytes());
+        mp4.extend_from_slice(b"moov");
+        mp4.extend_from_slice(&moov_inner);
+        mp4.extend_from_slice(&uuid_box);
+
+        let tmp = std::env::temp_dir().join(format!("test_vid_meta_{}.mp4", std::process::id()));
+        fs::write(&tmp, &mp4).unwrap();
+        let meta = read_video_metadata_fast(&tmp);
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(meta.camera.as_deref(), Some("Sony ILME-FX3"));
+        assert_eq!(meta.date_taken.as_deref(), Some("2024-10-31 17:39:31"));
+        assert_eq!(meta.width, Some(3840));
+        assert_eq!(meta.height, Some(2160));
+        assert!(normalize_video_device_label("Lavf58.29.100").is_none());
+        assert_eq!(normalize_video_device_label("DJIAction2").as_deref(), Some("DJI Action 2"));
     }
 }

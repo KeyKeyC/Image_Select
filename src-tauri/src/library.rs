@@ -16,6 +16,10 @@ pub struct HistoryEntry {
     pub kept: usize,
     #[serde(default)]
     pub last_opened_ms: u64,
+    #[serde(default)]
+    pub last_item_id: Option<String>,
+    #[serde(default)]
+    pub last_item_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +39,10 @@ pub struct Project {
     pub folders: Vec<ProjectFolder>,
     #[serde(default)]
     pub created_ms: u64,
+    #[serde(default)]
+    pub last_item_id: Option<String>,
+    #[serde(default)]
+    pub last_item_name: Option<String>,
 }
 
 fn default_true() -> bool {

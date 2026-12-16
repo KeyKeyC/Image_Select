@@ -90,14 +90,14 @@ fn parse_ifd<'a>(
         let tag = u16_at(base, off, e)?;
         let field_type = u16_at(base, off + 2, e)?;
         let cnt = u32_at(base, off + 4, e)? as usize;
-        if cnt > 65_536 {
-            continue;
-        }
         let mut raw_value = [0u8; 4];
         raw_value.copy_from_slice(&base[off + 8..off + 12]);
 
         let unit = type_unit_size(field_type);
         let total = unit.saturating_mul(cnt);
+        if total > 2 * 1024 * 1024 {
+            continue;
+        }
         let data = if total == 0 {
             None
         } else if total <= 4 {
@@ -524,6 +524,471 @@ fn parse_panasonic_makernote(
     })
 }
 
+fn nikon_51pt_rc(pt: u8) -> Option<(usize, usize)> {
+    // Verified against ExifTool Nikon.pm %afPoints51 (rows A-E = 0..4, cols 1-11 = 0..10)
+    let (r, c) = match pt {
+        1 => (2, 5),  2 => (1, 5),  3 => (0, 4),  4 => (3, 5),  5 => (4, 4),
+        6 => (2, 6),  7 => (1, 6),  8 => (0, 5),  9 => (3, 6), 10 => (4, 5),
+        11 => (2, 4), 12 => (1, 4), 13 => (0, 3), 14 => (3, 4), 15 => (4, 3),
+        16 => (2, 7), 17 => (1, 7), 18 => (0, 6), 19 => (3, 7), 20 => (4, 6),
+        21 => (2, 8), 22 => (1, 8), 23 => (0, 7), 24 => (3, 8), 25 => (4, 7),
+        26 => (2, 9), 27 => (1, 9), 28 => (0, 8), 29 => (3, 9), 30 => (4, 8),
+        31 => (2, 10),32 => (1, 10),33 => (3, 10),34 => (2, 3), 35 => (1, 3),
+        36 => (0, 2), 37 => (3, 3), 38 => (4, 2), 39 => (2, 2), 40 => (1, 2),
+        41 => (0, 1), 42 => (3, 2), 43 => (4, 1), 44 => (2, 1), 45 => (1, 1),
+        46 => (0, 0), 47 => (3, 1), 48 => (4, 0), 49 => (2, 0), 50 => (1, 0),
+        51 => (3, 0),
+        _ => return None,
+    };
+    Some((r, c))
+}
+
+fn nikon_39pt_rc(pt: u8) -> Option<(usize, usize)> {
+    // Verified against ExifTool Nikon.pm %afPoints39 (rows A-E = 0..4, cols 1-11 = 0..10; A1-3 & E1-3 sit over cols 4..6)
+    let (r, c) = match pt {
+        1 => (2, 5),  2 => (1, 5),  3 => (0, 5),  4 => (3, 5),  5 => (4, 5),
+        6 => (2, 6),  7 => (1, 6),  8 => (0, 6),  9 => (3, 6), 10 => (4, 6),
+        11 => (2, 4), 12 => (1, 4), 13 => (0, 4), 14 => (3, 4), 15 => (4, 4),
+        16 => (2, 7), 17 => (1, 7), 18 => (3, 7), 19 => (2, 8), 20 => (1, 8),
+        21 => (3, 8), 22 => (2, 9), 23 => (1, 9), 24 => (3, 9), 25 => (2, 10),
+        26 => (1, 10),27 => (3, 10),28 => (2, 3), 29 => (1, 3), 30 => (3, 3),
+        31 => (2, 2), 32 => (1, 2), 33 => (3, 2), 34 => (2, 1), 35 => (1, 1),
+        36 => (3, 1), 37 => (2, 0), 38 => (1, 0), 39 => (3, 0),
+        _ => return None,
+    };
+    Some((r, c))
+}
+
+/// Exact 153-point AF grid lookup matching ExifTool `Nikon.pm %afPoints153` (rows A-I = 0..8, cols 1-17 = 0..16).
+fn nikon_153pt_rc(pt: u8) -> Option<(usize, usize)> {
+    if !(1..=153).contains(&pt) {
+        return None;
+    }
+    const COLS: [usize; 17] = [8, 9, 10, 7, 6, 11, 12, 13, 14, 15, 16, 5, 4, 3, 2, 1, 0];
+    const ROWS: [usize; 9] = [4, 3, 2, 1, 0, 5, 6, 7, 8];
+    let idx = (pt - 1) as usize;
+    let group = idx / 9;
+    let rem = idx % 9;
+    Some((ROWS[rem], COLS[group]))
+}
+
+fn nikon_81pt_rc(pt: u8) -> Option<(usize, usize)> {
+    // Verified against ExifTool Nikon.pm %afPoints81 (rows A-I = 0..8, cols 1-9 = 0..8)
+    let (r, c) = match pt {
+         1 => (4, 4),  2 => (3, 4),  3 => (2, 4),  4 => (1, 4),  5 => (0, 4),
+         6 => (5, 4),  7 => (6, 4),  8 => (7, 4),  9 => (8, 4), 10 => (4, 5),
+        11 => (3, 5), 12 => (2, 5), 13 => (1, 5), 14 => (0, 5), 15 => (5, 5),
+        16 => (6, 5), 17 => (7, 5), 18 => (8, 5), 19 => (4, 3), 20 => (3, 3),
+        21 => (2, 3), 22 => (1, 3), 23 => (0, 3), 24 => (5, 3), 25 => (6, 3),
+        26 => (7, 3), 27 => (8, 3), 28 => (4, 6), 29 => (3, 6), 30 => (2, 6),
+        31 => (1, 6), 32 => (0, 6), 33 => (5, 6), 34 => (6, 6), 35 => (7, 6),
+        36 => (8, 6), 37 => (4, 2), 38 => (3, 2), 39 => (2, 2), 40 => (1, 2),
+        41 => (0, 2), 42 => (5, 2), 43 => (6, 2), 44 => (7, 2), 45 => (8, 2),
+        46 => (4, 7), 47 => (3, 7), 48 => (2, 7), 49 => (1, 7), 50 => (0, 7),
+        51 => (5, 7), 52 => (6, 7), 53 => (7, 7), 54 => (8, 7), 55 => (4, 1),
+        56 => (3, 1), 57 => (2, 1), 58 => (1, 1), 59 => (0, 1), 60 => (5, 1),
+        61 => (6, 1), 62 => (7, 1), 63 => (8, 1), 64 => (4, 8), 65 => (3, 8),
+        66 => (2, 8), 67 => (1, 8), 68 => (0, 8), 69 => (5, 8), 70 => (6, 8),
+        71 => (7, 8), 72 => (8, 8), 73 => (4, 0), 74 => (3, 0), 75 => (2, 0),
+        76 => (1, 0), 77 => (0, 0), 78 => (5, 0), 79 => (6, 0), 80 => (7, 0),
+        81 => (8, 0),
+        _ => return None,
+    };
+    Some((r, c))
+}
+
+fn nikon_11pt_xy(idx_1based: u8) -> Option<(f32, f32)> {
+    let (cx, cy) = match idx_1based {
+        1 => (0.50, 0.50),  // Center
+        2 => (0.50, 0.30),  // Top
+        3 => (0.50, 0.70),  // Bottom
+        4 => (0.34, 0.50),  // Mid-left
+        5 => (0.34, 0.34),  // Upper-left
+        6 => (0.34, 0.66),  // Lower-left
+        7 => (0.20, 0.50),  // Far Left
+        8 => (0.66, 0.50),  // Mid-right
+        9 => (0.66, 0.34),  // Upper-right
+        10 => (0.66, 0.66), // Lower-right
+        11 => (0.80, 0.50), // Far Right
+        _ => return None,
+    };
+    Some((cx, cy))
+}
+
+fn nikon_af_mode_label(ver: &[u8], data: &[u8]) -> String {
+    let ver_str = String::from_utf8_lossy(ver);
+    if ver.len() >= 2 && ver[0] == b'0' && ver[1] >= b'4' && data.len() > 5 {
+        let mode_str = match data[5] {
+            192 => "Pinpoint",
+            193 => "Single",
+            195 => "Wide (S)",
+            196 => "Wide (L)",
+            197 => "Auto-Area",
+            204 => "Dynamic (S)",
+            205 => "Dynamic (M)",
+            206 => "Dynamic (L)",
+            207 => "3D-tracking",
+            208 => "Wide (C1/C2)",
+            m => return format!("AFInfo2 v{} Mode #{}", ver_str, m),
+        };
+        return format!("Nikon {} (v{})", mode_str, ver_str);
+    }
+    if data.get(4) == Some(&1) {
+        return format!("Nikon LiveView AF (v{})", ver_str);
+    }
+    format!("Nikon AFInfo2 v{}", ver_str)
+}
+
+fn grid_box(
+    r: usize,
+    c: usize,
+    rows: usize,
+    cols: usize,
+    x_span: (f32, f32),
+    y_span: (f32, f32),
+    bw: f32,
+    bh: f32,
+    orientation: u32,
+) -> FocusPointBox {
+    let cx = if cols <= 1 {
+        0.5
+    } else {
+        x_span.0 + (x_span.1 - x_span.0) * (c as f32 / (cols - 1) as f32)
+    };
+    let cy = if rows <= 1 {
+        0.5
+    } else {
+        y_span.0 + (y_span.1 - y_span.0) * (r as f32 / (rows - 1) as f32)
+    };
+    make_centered_box(cx, cy, bw, bh, "af_point", true, orientation)
+}
+
+fn parse_nikon_af_info2(
+    data: &[u8],
+    mn_e: Endian,
+    orientation: u32,
+    model: &str,
+) -> Option<FocusOverlayData> {
+    if data.len() < 8 {
+        return None;
+    }
+    let ver = &data[0..4];
+    let is_v0100 = ver == b"0100";
+    let is_v0101 = ver == b"0101";
+    let is_v03 = ver.len() == 4 && ver[0] == b'0' && ver[1] == b'3';
+    let is_v04_plus = ver.len() == 4 && ver[0] == b'0' && ver[1] >= b'4';
+
+    // 1. Direct normalized AF area rectangle (Z-series mirrorless + DSLR LiveView contrast/hybrid AF)
+    let coord_spec: Option<(usize, usize, usize, usize, usize, usize, Option<usize>, bool)> =
+        if is_v0100 {
+            Some((0x10, 0x12, 0x14, 0x16, 0x18, 0x1a, Some(0x1c), data[4] == 1))
+        } else if is_v0101 {
+            Some((0x46, 0x48, 0x4a, 0x4c, 0x4e, 0x50, Some(0x52), data[4] == 1))
+        } else if is_v03 {
+            Some((0x2a, 0x2c, 0x2e, 0x30, 0x32, 0x34, None, data[7] == 1))
+        } else if is_v04_plus {
+            Some((0x3e, 0x40, 0x42, 0x44, 0x46, 0x48, Some(0x4a), data[7] == 1))
+        } else {
+            None
+        };
+
+    if let Some((w_off, h_off, x_off, y_off, bw_off, bh_off, focus_off, coord_enabled)) = coord_spec
+    {
+        if coord_enabled {
+            if let (Some(af_w), Some(af_h), Some(ax), Some(ay)) = (
+                u16_at(data, w_off, mn_e),
+                u16_at(data, h_off, mn_e),
+                u16_at(data, x_off, mn_e),
+                u16_at(data, y_off, mn_e),
+            ) {
+                if af_w > 0 && af_h > 0 && ax <= af_w && ay <= af_h && (ax > 0 || ay > 0) {
+                    let area_w = u16_at(data, bw_off, mn_e).unwrap_or(0);
+                    let area_h = u16_at(data, bh_off, mn_e).unwrap_or(0);
+                    let cx = (ax as f32 / af_w as f32).clamp(0.01, 0.99);
+                    let cy = (ay as f32 / af_h as f32).clamp(0.01, 0.99);
+                    let bw = if area_w > 0 {
+                        (area_w as f32 / af_w as f32).clamp(0.018, 0.85)
+                    } else {
+                        0.042
+                    };
+                    let bh = if area_h > 0 {
+                        (area_h as f32 / af_h as f32).clamp(0.018, 0.85)
+                    } else {
+                        (0.042 * (af_w as f32 / af_h as f32)).clamp(0.025, 0.09)
+                    };
+                    let in_focus = focus_off
+                        .and_then(|fo| data.get(fo))
+                        .map(|&v| v != 0)
+                        .unwrap_or(true);
+                    let b = make_centered_box(cx, cy, bw, bh, "af_point", in_focus, orientation);
+                    return Some(FocusOverlayData {
+                        source: Some("Nikon MakerNotes".to_string()),
+                        af_area_mode: Some(nikon_af_mode_label(ver, data)),
+                        boxes: vec![b],
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Expeed 7 (V04xx) AFPointsUsed bitmask when AFCoordinatesAvailable == 0 (Auto-Area / 3D-tracking)
+    if is_v04_plus && data.len() > 0x0a {
+        let (rows, cols, byte_len) = if model.contains("Z 8") || model.contains("Z 9") || ver == b"0400" {
+            (15usize, 27usize, 51usize)
+        } else if model.contains("Z50_2") || model.contains("Z 50II") {
+            (11usize, 21usize, 29usize)
+        } else {
+            (13usize, 23usize, 38usize)
+        };
+        if let Some(mask) = data.get(0x0a..0x0a + byte_len) {
+            let mut boxes = Vec::new();
+            for (bi, &byte) in mask.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                for bit in 0..8 {
+                    if (byte & (1 << bit)) != 0 {
+                        let idx = bi * 8 + bit;
+                        let r = idx / cols;
+                        let c = idx % cols;
+                        if r < rows {
+                            boxes.push(grid_box(
+                                r,
+                                c,
+                                rows,
+                                cols,
+                                (0.08, 0.92),
+                                (0.08, 0.92),
+                                0.036,
+                                0.046,
+                                orientation,
+                            ));
+                            if boxes.len() >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if boxes.len() >= 16 {
+                    break;
+                }
+            }
+            if !boxes.is_empty() {
+                return Some(FocusOverlayData {
+                    source: Some("Nikon MakerNotes".to_string()),
+                    af_area_mode: Some(nikon_af_mode_label(ver, data)),
+                    boxes,
+                });
+            }
+        }
+    }
+
+    // 3. Expeed 6 (V03xx) & DSLR OVF FocusPointSchema (PrimaryAFPoint + AFPointsUsed bitmask fallback)
+    let schema = data[6];
+    let primary_opt = if is_v0100 {
+        data.get(7).copied()
+    } else if is_v0101 {
+        data.get(0x44).copied()
+    } else if is_v03 {
+        data.get(0x38).copied()
+    } else {
+        None
+    };
+
+    let map_primary = |pt: u8| -> Option<FocusPointBox> {
+        if pt == 0 {
+            return None;
+        }
+        match schema {
+            1 => {
+                let (r, c) = nikon_51pt_rc(pt)?;
+                Some(grid_box(r, c, 5, 11, (0.18, 0.82), (0.24, 0.76), 0.042, 0.056, orientation))
+            }
+            2 => {
+                let (cx, cy) = nikon_11pt_xy(pt)?;
+                Some(make_centered_box(cx, cy, 0.045, 0.06, "af_point", true, orientation))
+            }
+            3 => {
+                let (r, c) = nikon_39pt_rc(pt)?;
+                Some(grid_box(r, c, 5, 11, (0.20, 0.80), (0.25, 0.75), 0.042, 0.056, orientation))
+            }
+            7 => {
+                // 153-point (Multi-CAM 20K): D5 / D500 / D850 / D6
+                let (r, c) = nikon_153pt_rc(pt)?;
+                let (x_span, y_span) = if model.contains("D500") {
+                    ((0.06, 0.94), (0.12, 0.88))
+                } else {
+                    ((0.15, 0.85), (0.22, 0.78))
+                };
+                Some(grid_box(r, c, 9, 17, x_span, y_span, 0.032, 0.044, orientation))
+            }
+            8 => {
+                let (r, c) = nikon_81pt_rc(pt)?;
+                Some(grid_box(r, c, 9, 9, (0.10, 0.90), (0.10, 0.90), 0.045, 0.055, orientation))
+            }
+            9 if pt == 1 => {
+                Some(make_centered_box(0.5, 0.5, 0.04, 0.052, "af_point", true, orientation))
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(pt) = primary_opt {
+        if let Some(b) = map_primary(pt) {
+            return Some(FocusOverlayData {
+                source: Some("Nikon MakerNotes".to_string()),
+                af_area_mode: Some(nikon_af_mode_label(ver, data)),
+                boxes: vec![b],
+            });
+        }
+    }
+
+    // Fallback to AFPointsUsed bitmask at 0x08 (V0100), 0x30 (V0101), or 0x0a (V03xx)
+    let mask_off = if is_v0101 {
+        0x30usize
+    } else if is_v03 {
+        0x0ausize
+    } else {
+        0x08usize
+    };
+    if data.len() > mask_off {
+        let mut boxes = Vec::new();
+        let byte_len = match schema {
+            1 => 7,
+            2 => 2,
+            3 => 5,
+            7 => 20,
+            8 => 11,
+            _ => 0,
+        };
+        if let Some(mask) = data.get(mask_off..mask_off + byte_len) {
+            if schema == 2 {
+                let bits = u16_at(mask, 0, Endian::Little).unwrap_or(0);
+                for bit in 0..11u8 {
+                    if (bits & (1u16 << bit)) != 0 {
+                        if let Some((cx, cy)) = nikon_11pt_xy(bit + 1) {
+                            boxes.push(make_centered_box(cx, cy, 0.045, 0.06, "af_point", true, orientation));
+                        }
+                    }
+                }
+            } else {
+                for (bi, &byte) in mask.iter().enumerate() {
+                    if byte == 0 {
+                        continue;
+                    }
+                    for bit in 0..8 {
+                        if (byte & (1 << bit)) != 0 {
+                            let pt_1based = (bi * 8 + bit + 1) as u8;
+                            if let Some(b) = map_primary(pt_1based) {
+                                boxes.push(b);
+                                if boxes.len() >= 12 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if boxes.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !boxes.is_empty() {
+            return Some(FocusOverlayData {
+                source: Some("Nikon MakerNotes".to_string()),
+                af_area_mode: Some(nikon_af_mode_label(ver, data)),
+                boxes,
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_nikon_af_info_legacy(data: &[u8], mn_e: Endian, orientation: u32) -> Option<FocusOverlayData> {
+    if data.len() < 4 {
+        return None;
+    }
+    let mut boxes = Vec::new();
+    let bits = u16_at(data, 2, mn_e).unwrap_or(0);
+    for bit in 0..11u8 {
+        if (bits & (1u16 << bit)) != 0 {
+            if let Some((cx, cy)) = nikon_11pt_xy(bit + 1) {
+                boxes.push(make_centered_box(cx, cy, 0.045, 0.06, "af_point", true, orientation));
+            }
+        }
+    }
+    if boxes.is_empty() {
+        if let Some((cx, cy)) = nikon_11pt_xy(data[1].saturating_add(1)) {
+            boxes.push(make_centered_box(cx, cy, 0.045, 0.06, "af_point", true, orientation));
+        }
+    }
+    if boxes.is_empty() {
+        return None;
+    }
+    Some(FocusOverlayData {
+        source: Some("Nikon MakerNotes".to_string()),
+        af_area_mode: Some("Nikon AFInfo (11-pt)".to_string()),
+        boxes,
+    })
+}
+
+fn parse_nikon_makernote(
+    tiff_base: &[u8],
+    mn: &[u8],
+    outer_e: Endian,
+    orientation: u32,
+    model: &str,
+) -> Option<FocusOverlayData> {
+    let mn_offset = (mn.as_ptr() as usize).saturating_sub(tiff_base.as_ptr() as usize);
+    let in_parent =
+        mn.as_ptr() as usize >= tiff_base.as_ptr() as usize && mn_offset + mn.len() <= tiff_base.len();
+
+    // Nikon Type 3 MakerNote wraps an independent TIFF container starting at byte 10 after "Nikon\0..."
+    let (entries, mn_e) = if mn.len() >= 18 && mn.starts_with(b"Nikon\0") {
+        let mn_tiff = &mn[10..];
+        if let Some((te, ifd_off)) = tiff_header(mn_tiff) {
+            (parse_ifd(mn_tiff, ifd_off, te)?.0, te)
+        } else if in_parent {
+            (
+                parse_ifd(tiff_base, mn_offset + 8, outer_e)
+                    .or_else(|| parse_ifd(mn, 8, outer_e))?
+                    .0,
+                outer_e,
+            )
+        } else {
+            (parse_ifd(mn, 8, outer_e)?.0, outer_e)
+        }
+    } else if in_parent {
+        (
+            parse_ifd(tiff_base, mn_offset, outer_e)
+                .or_else(|| parse_ifd(mn, 0, outer_e))?
+                .0,
+            outer_e,
+        )
+    } else {
+        (parse_ifd(mn, 0, outer_e)?.0, outer_e)
+    };
+
+    if let Some(ent) = entries.iter().find(|x| x.tag == 0x00b7) {
+        if let Some(bytes) = ent.data {
+            if let Some(res) = parse_nikon_af_info2(bytes, mn_e, orientation, model) {
+                return Some(res);
+            }
+        }
+    }
+
+    if let Some(ent) = entries.iter().find(|x| x.tag == 0x0088) {
+        if let Some(bytes) = ent.data {
+            if let Some(res) = parse_nikon_af_info_legacy(bytes, mn_e, orientation) {
+                return Some(res);
+            }
+        }
+    }
+
+    None
+}
+
 /// Parses MakerNotes from a standard TIFF container (TIFF-RAW or EXIF APP1 payload).
 fn parse_focus_from_tiff(
     tiff: &[u8],
@@ -536,6 +1001,12 @@ fn parse_focus_from_tiff(
     let make = ifd0
         .iter()
         .find(|x| x.tag == 0x010f)
+        .and_then(read_ascii_entry)
+        .unwrap_or_default()
+        .to_uppercase();
+    let model = ifd0
+        .iter()
+        .find(|x| x.tag == 0x0110)
         .and_then(read_ascii_entry)
         .unwrap_or_default()
         .to_uppercase();
@@ -588,6 +1059,11 @@ fn parse_focus_from_tiff(
             }
             if make.contains("PANASONIC") || make.contains("LEICA") || mn.starts_with(b"Panasonic") {
                 if let Some(res) = parse_panasonic_makernote(tiff, mn, e, orientation, dims) {
+                    return Some(res);
+                }
+            }
+            if make.contains("NIKON") || mn.starts_with(b"Nikon\0") {
+                if let Some(res) = parse_nikon_makernote(tiff, mn, e, orientation, &model) {
                     return Some(res);
                 }
             }
@@ -822,6 +1298,10 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
         "-FocusPixel",
         "-AFImageWidth",
         "-AFImageHeight",
+        "-AFAreaXPosition",
+        "-AFAreaYPosition",
+        "-AFAreaWidth",
+        "-AFAreaHeight",
         "-AFAreaXPositions",
         "-AFAreaYPositions",
         "-AFAreaWidths",
@@ -927,6 +1407,36 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
                 fp[1] / img_h,
                 0.045,
                 0.06,
+                "af_point",
+                true,
+                orient,
+            ));
+        }
+    }
+
+    if boxes.is_empty() {
+        let af_w = obj.get("AFImageWidth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let af_h = obj.get("AFImageHeight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let ax = obj.get("AFAreaXPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let ay = obj.get("AFAreaYPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        if af_w > 0.0 && af_h > 0.0 && (ax > 0.0 || ay > 0.0) && ax <= af_w && ay <= af_h {
+            let aw = obj.get("AFAreaWidth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let ah = obj.get("AFAreaHeight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let bw = if aw > 0.0 {
+                (aw / af_w).clamp(0.018, 0.85)
+            } else {
+                0.042
+            };
+            let bh = if ah > 0.0 {
+                (ah / af_h).clamp(0.018, 0.85)
+            } else {
+                (0.042 * (af_w / af_h)).clamp(0.025, 0.09)
+            };
+            boxes.push(make_centered_box(
+                ax / af_w,
+                ay / af_h,
+                bw,
+                bh,
                 "af_point",
                 true,
                 orient,
@@ -1403,5 +1913,244 @@ mod tests {
         let edge_val = energy[32 * 64 + 32];
         let flat_val = energy[32 * 64 + 10];
         assert!(edge_val > 60 && flat_val == 0);
+    }
+
+    fn build_nikon_test_tiff(orient: u16, model: &[u8], af_info2: &[u8]) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        let ifd0_off = 8usize;
+        let ifd0_len = 2 + 4 * 12 + 4; // 54
+        let make_off = ifd0_off + ifd0_len; // 62
+        let make_bytes = b"NIKON CORPORATION\0";
+        let model_off = make_off + make_bytes.len();
+        let exif_ifd_off = (model_off + model.len() + 1) & !1;
+        let exif_ifd_len = 2 + 12 + 4; // 18
+        let mn_off = exif_ifd_off + exif_ifd_len;
+
+        // Build Nikon Type 3 MakerNote (MM big-endian inside "Nikon\0\x02\x10\0\0")
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0\x02\x10\0\0");
+        let tiff_start = mn.len(); // 10
+        mn.extend_from_slice(b"MM\0*");
+        mn.extend_from_slice(&8u32.to_be_bytes()); // IFD0 @ 8 relative to tiff_start
+        mn.extend_from_slice(&1u16.to_be_bytes());
+        let af_rel_off = 8 + 2 + 12 + 4; // 26
+        mn.extend_from_slice(&0x00b7u16.to_be_bytes());
+        mn.extend_from_slice(&7u16.to_be_bytes());
+        mn.extend_from_slice(&(af_info2.len() as u32).to_be_bytes());
+        mn.extend_from_slice(&(af_rel_off as u32).to_be_bytes());
+        mn.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(mn.len() - tiff_start, af_rel_off);
+        mn.extend_from_slice(af_info2);
+
+        tiff.resize(mn_off + mn.len(), 0);
+        tiff[make_off..make_off + make_bytes.len()].copy_from_slice(make_bytes);
+        tiff[model_off..model_off + model.len()].copy_from_slice(model);
+
+        tiff[ifd0_off..ifd0_off + 2].copy_from_slice(&4u16.to_le_bytes());
+        let mut cur = Vec::new();
+        push_ifd_entry(&mut cur, 0x010f, 2, make_bytes.len() as u32, make_off as u32);
+        push_ifd_entry(&mut cur, 0x0110, 2, model.len() as u32, model_off as u32);
+        push_ifd_entry(&mut cur, 0x0112, 3, 1, orient as u32);
+        push_ifd_entry(&mut cur, 0x8769, 4, 1, exif_ifd_off as u32);
+        cur.extend_from_slice(&0u32.to_le_bytes());
+        tiff[ifd0_off + 2..ifd0_off + 2 + cur.len()].copy_from_slice(&cur);
+
+        tiff[exif_ifd_off..exif_ifd_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        let mut ebuf = Vec::new();
+        push_ifd_entry(&mut ebuf, 0x927c, 7, mn.len() as u32, mn_off as u32);
+        ebuf.extend_from_slice(&0u32.to_le_bytes());
+        tiff[exif_ifd_off + 2..exif_ifd_off + 2 + ebuf.len()].copy_from_slice(&ebuf);
+
+        tiff[mn_off..mn_off + mn.len()].copy_from_slice(&mn);
+        tiff
+    }
+
+    #[test]
+    fn test_nikon_af_info2_v0300_v0400_v0100_and_orientation() {
+        let put_be16 = |buf: &mut [u8], off: usize, val: u16| {
+            buf[off..off + 2].copy_from_slice(&val.to_be_bytes());
+        };
+
+        // 1. Nikon Z6 II (V0300): AFImage=6048x4024, pos=(4536, 1006) -> (0.75, 0.25), Orient=1
+        let mut v0300 = vec![0u8; 0x3a];
+        v0300[0..4].copy_from_slice(b"0300");
+        v0300[6] = 8;
+        v0300[7] = 1; // AFCoordinatesAvailable = 1
+        put_be16(&mut v0300, 0x2a, 6048);
+        put_be16(&mut v0300, 0x2c, 4024);
+        put_be16(&mut v0300, 0x2e, 4536);
+        put_be16(&mut v0300, 0x30, 1006);
+        put_be16(&mut v0300, 0x32, 300);
+        put_be16(&mut v0300, 0x34, 200);
+        let tiff3 = build_nikon_test_tiff(1, b"NIKON Z 6_2\0", &v0300);
+        let res3 = parse_focus_from_tiff(&tiff3, None, None).unwrap();
+        assert_eq!(res3.source.as_deref(), Some("Nikon MakerNotes"));
+        assert_eq!(res3.boxes.len(), 1);
+        assert!(((res3.boxes[0].x + res3.boxes[0].w * 0.5) - 0.75).abs() < 0.01);
+        assert!(((res3.boxes[0].y + res3.boxes[0].h * 0.5) - 0.25).abs() < 0.01);
+
+        // 2. Nikon Z8 (V0400): pos=(2064, 2752) -> unoriented (0.25, 0.5), Orient=6 -> visual ~(0.5, 0.25)
+        let mut v0400 = vec![0u8; 0x4c];
+        v0400[0..4].copy_from_slice(b"0400");
+        v0400[5] = 207; // 3D-tracking
+        v0400[7] = 1;   // AFCoordinatesAvailable = 1
+        put_be16(&mut v0400, 0x3e, 8256);
+        put_be16(&mut v0400, 0x40, 5504);
+        put_be16(&mut v0400, 0x42, 2064);
+        put_be16(&mut v0400, 0x44, 2752);
+        put_be16(&mut v0400, 0x46, 400);
+        put_be16(&mut v0400, 0x48, 400);
+        v0400[0x4a] = 1; // FocusResult = Focus
+        let tiff4 = build_nikon_test_tiff(6, b"NIKON Z 8\0", &v0400);
+        let res4 = parse_focus_from_tiff(&tiff4, None, None).unwrap();
+        assert_eq!(res4.source.as_deref(), Some("Nikon MakerNotes"));
+        assert!(res4.af_area_mode.as_deref().unwrap().contains("3D-tracking"));
+        assert!(res4.boxes[0].in_focus);
+        assert!(((res4.boxes[0].x + res4.boxes[0].w * 0.5) - 0.50).abs() < 0.02);
+        assert!(((res4.boxes[0].y + res4.boxes[0].h * 0.5) - 0.25).abs() < 0.02);
+
+        // 3. Nikon D750 (V0100) 51-pt OVF: PrimaryAFPoint=1 (Center C6) -> (0.5, 0.5)
+        let mut v0100_ovf = vec![0u8; 0x1e];
+        v0100_ovf[0..4].copy_from_slice(b"0100");
+        v0100_ovf[4] = 0; // Phase Detect OVF
+        v0100_ovf[6] = 1; // 51-point
+        v0100_ovf[7] = 1; // C6 (Center)
+        let tiff_ovf = build_nikon_test_tiff(1, b"NIKON D750\0", &v0100_ovf);
+        let res_ovf = parse_focus_from_tiff(&tiff_ovf, None, None).unwrap();
+        assert_eq!(res_ovf.source.as_deref(), Some("Nikon MakerNotes"));
+        assert!(((res_ovf.boxes[0].x + res_ovf.boxes[0].w * 0.5) - 0.50).abs() < 0.01);
+        assert!(((res_ovf.boxes[0].y + res_ovf.boxes[0].h * 0.5) - 0.50).abs() < 0.01);
+
+        // 4. Nikon D750 (V0100) Live View Contrast Detect: pos=(3008, 2008) in 6016x4016 -> (0.5, 0.5)
+        let mut v0100_lv = vec![0u8; 0x20];
+        v0100_lv[0..4].copy_from_slice(b"0100");
+        v0100_lv[4] = 1; // Contrast Detect Live View
+        put_be16(&mut v0100_lv, 0x10, 6016);
+        put_be16(&mut v0100_lv, 0x12, 4016);
+        put_be16(&mut v0100_lv, 0x14, 3008);
+        put_be16(&mut v0100_lv, 0x16, 2008);
+        put_be16(&mut v0100_lv, 0x18, 400);
+        put_be16(&mut v0100_lv, 0x1a, 300);
+        v0100_lv[0x1c] = 1;
+        let tiff_lv = build_nikon_test_tiff(1, b"NIKON D750\0", &v0100_lv);
+        let res_lv = parse_focus_from_tiff(&tiff_lv, None, None).unwrap();
+        assert_eq!(res_lv.source.as_deref(), Some("Nikon MakerNotes"));
+        assert!(((res_lv.boxes[0].x + res_lv.boxes[0].w * 0.5) - 0.50).abs() < 0.01);
+        assert!(((res_lv.boxes[0].y + res_lv.boxes[0].h * 0.5) - 0.50).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_nikon_large_makernote_over_64kb_z8_little_endian() {
+        let mut v0400 = vec![0u8; 80];
+        v0400[0..4].copy_from_slice(b"0400");
+        v0400[4] = 2;
+        v0400[5] = 197; // Auto-Area
+        v0400[7] = 1; // AFCoordinatesAvailable = 1
+        v0400[0x3e..0x40].copy_from_slice(&8256u16.to_le_bytes());
+        v0400[0x40..0x42].copy_from_slice(&5504u16.to_le_bytes());
+        v0400[0x42..0x44].copy_from_slice(&3182u16.to_le_bytes());
+        v0400[0x44..0x46].copy_from_slice(&1587u16.to_le_bytes());
+        v0400[0x46..0x48].copy_from_slice(&196u16.to_le_bytes());
+        v0400[0x48..0x4a].copy_from_slice(&196u16.to_le_bytes());
+        v0400[0x4a] = 1;
+
+        // Build >180KB Nikon Type 3 MakerNote with Little-Endian inner TIFF (matching Z8/Zf NEF)
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"Nikon\0\x02\x11\0\0");
+        let tiff_start = mn.len(); // 10
+        mn.extend_from_slice(b"II*\0");
+        mn.extend_from_slice(&8u32.to_le_bytes());
+        mn.extend_from_slice(&1u16.to_le_bytes());
+        let af_rel_off = 8 + 2 + 12 + 4; // 26
+        mn.extend_from_slice(&0x00b7u16.to_le_bytes());
+        mn.extend_from_slice(&7u16.to_le_bytes());
+        mn.extend_from_slice(&(v0400.len() as u32).to_le_bytes());
+        mn.extend_from_slice(&(af_rel_off as u32).to_le_bytes());
+        mn.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(mn.len() - tiff_start, af_rel_off);
+        mn.extend_from_slice(&v0400);
+        // Pad MakerNote past 180 KB (> 65_536 limit)
+        mn.resize(185_000, 0);
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        let ifd0_off = 8usize;
+        let ifd0_len = 2 + 4 * 12 + 4;
+        let make_off = ifd0_off + ifd0_len;
+        let make_bytes = b"NIKON CORPORATION\0";
+        let model_off = make_off + make_bytes.len();
+        let model_bytes = b"NIKON Z 8\0";
+        let exif_ifd_off = (model_off + model_bytes.len() + 1) & !1;
+        let exif_ifd_len = 2 + 12 + 4;
+        let mn_off = exif_ifd_off + exif_ifd_len;
+
+        tiff.resize(mn_off + mn.len(), 0);
+        tiff[make_off..make_off + make_bytes.len()].copy_from_slice(make_bytes);
+        tiff[model_off..model_off + model_bytes.len()].copy_from_slice(model_bytes);
+
+        tiff[ifd0_off..ifd0_off + 2].copy_from_slice(&4u16.to_le_bytes());
+        let mut cur = Vec::new();
+        push_ifd_entry(&mut cur, 0x010f, 2, make_bytes.len() as u32, make_off as u32);
+        push_ifd_entry(&mut cur, 0x0110, 2, model_bytes.len() as u32, model_off as u32);
+        push_ifd_entry(&mut cur, 0x0112, 3, 1, 1);
+        push_ifd_entry(&mut cur, 0x8769, 4, 1, exif_ifd_off as u32);
+        cur.extend_from_slice(&0u32.to_le_bytes());
+        tiff[ifd0_off + 2..ifd0_off + 2 + cur.len()].copy_from_slice(&cur);
+
+        tiff[exif_ifd_off..exif_ifd_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        let mut ebuf = Vec::new();
+        push_ifd_entry(&mut ebuf, 0x927c, 7, mn.len() as u32, mn_off as u32);
+        ebuf.extend_from_slice(&0u32.to_le_bytes());
+        tiff[exif_ifd_off + 2..exif_ifd_off + 2 + ebuf.len()].copy_from_slice(&ebuf);
+        tiff[mn_off..mn_off + mn.len()].copy_from_slice(&mn);
+
+        let res = parse_focus_from_tiff(&tiff, None, None).unwrap();
+        assert_eq!(res.source.as_deref(), Some("Nikon MakerNotes"));
+        assert!(res.af_area_mode.as_deref().unwrap().contains("Auto-Area"));
+        assert_eq!(res.boxes.len(), 1);
+        assert!(res.boxes[0].in_focus);
+        let cx = res.boxes[0].x + res.boxes[0].w * 0.5;
+        let cy = res.boxes[0].y + res.boxes[0].h * 0.5;
+        assert!((cx - (3182.0 / 8256.0)).abs() < 0.01);
+        assert!((cy - (1587.0 / 5504.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_nikon_d850_153pt_v0101_primary_and_mask() {
+        // Primary 153pt mapping: 1=E9 center, 37=E7 left, 64=E14 right, 102=C6 upper-left
+        let mut v0101 = vec![0u8; 84];
+        v0101[0..4].copy_from_slice(b"0101");
+        v0101[4] = 0; // OVF Phase Detect
+        v0101[5] = 8; // Dynamic/Single OVF
+        v0101[6] = 7; // 153-point schema
+        v0101[0x44] = 37; // E7 (row 4, col 6)
+        let res37 = parse_focus_from_tiff(&build_nikon_test_tiff(1, b"NIKON D850\0", &v0101), None, None).unwrap();
+        assert_eq!(res37.source.as_deref(), Some("Nikon MakerNotes"));
+        let cx37 = res37.boxes[0].x + res37.boxes[0].w * 0.5;
+        let cy37 = res37.boxes[0].y + res37.boxes[0].h * 0.5;
+        assert!(cx37 < 0.5 && (cy37 - 0.5).abs() < 0.02);
+
+        v0101[0x44] = 64; // E14 (row 4, col 13)
+        let res64 = parse_focus_from_tiff(&build_nikon_test_tiff(1, b"NIKON D850\0", &v0101), None, None).unwrap();
+        let cx64 = res64.boxes[0].x + res64.boxes[0].w * 0.5;
+        assert!(cx64 > 0.65);
+
+        v0101[0x44] = 102; // C6 (row 2, col 5)
+        let res102 = parse_focus_from_tiff(&build_nikon_test_tiff(1, b"NIKON D850\0", &v0101), None, None).unwrap();
+        let cx102 = res102.boxes[0].x + res102.boxes[0].w * 0.5;
+        let cy102 = res102.boxes[0].y + res102.boxes[0].h * 0.5;
+        assert!(cx102 < 0.45 && cy102 < 0.45);
+
+        // Bitmask fallback at 0x30 when PrimaryAFPoint=0 (point 37 -> byte 4 bit 4 = 0x10 at 0x34)
+        v0101[0x44] = 0;
+        v0101[0x34] = 0x10;
+        let res_mask = parse_focus_from_tiff(&build_nikon_test_tiff(1, b"NIKON D850\0", &v0101), None, None).unwrap();
+        assert_eq!(res_mask.boxes.len(), 1);
+        let cxm = res_mask.boxes[0].x + res_mask.boxes[0].w * 0.5;
+        assert!((cxm - cx37).abs() < 0.001);
     }
 }
