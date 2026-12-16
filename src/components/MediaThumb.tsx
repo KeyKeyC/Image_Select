@@ -2,15 +2,32 @@ import { useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { Film, Image as ImageIcon, Loader2, Play } from "lucide-react";
 import type { MediaItem } from "../types";
+import { buildCssTransform, normalizeRotation } from "../utils/transform";
 
 // Global in-memory LRU cache: sourcePath -> asset URL
-const MAX_THUMB_CACHE = 1200;
+const MAX_THUMB_CACHE = 4000;
 const thumbUrlCache = new Map<string, string>();
 const inflightMap = new Map<string, Promise<string>>();
 
 export function clearThumbUrlCache(): void {
   thumbUrlCache.clear();
   inflightMap.clear();
+  hoverPreviewUrlCache.clear();
+  hoverPreviewInflight.clear();
+}
+
+export function seedThumbUrlCache(entries: [string, string][]): void {
+  for (const [sourcePath, thumbFilePath] of entries) {
+    if (!sourcePath || !thumbFilePath) continue;
+    setBoundedThumbCache(sourcePath, convertFileSrc(thumbFilePath));
+  }
+}
+
+export function seedHoverPreviewCache(entries: [string, string][]): void {
+  for (const [videoPath, previewFilePath] of entries) {
+    if (!videoPath || !previewFilePath) continue;
+    setBoundedHoverPreviewCache(videoPath, convertFileSrc(previewFilePath));
+  }
 }
 
 function setBoundedThumbCache(key: string, url: string): void {
@@ -60,6 +77,48 @@ function fetchThumbUrl(
   return promise;
 }
 
+const MAX_HOVER_PREVIEW_CACHE = 1000;
+const hoverPreviewUrlCache = new Map<string, string>();
+const hoverPreviewInflight = new Map<string, Promise<string>>();
+
+function setBoundedHoverPreviewCache(key: string, url: string): void {
+  if (hoverPreviewUrlCache.has(key)) {
+    hoverPreviewUrlCache.delete(key);
+  } else if (hoverPreviewUrlCache.size >= MAX_HOVER_PREVIEW_CACHE) {
+    const oldestKey = hoverPreviewUrlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      hoverPreviewUrlCache.delete(oldestKey);
+    }
+  }
+  hoverPreviewUrlCache.set(key, url);
+}
+
+function fetchHoverPreviewUrl(videoPath: string): Promise<string> {
+  const cached = hoverPreviewUrlCache.get(videoPath);
+  if (cached) {
+    hoverPreviewUrlCache.delete(videoPath);
+    hoverPreviewUrlCache.set(videoPath, cached);
+    return Promise.resolve(cached);
+  }
+  const existing = hoverPreviewInflight.get(videoPath);
+  if (existing) return existing;
+
+  const promise = invoke<string>("get_video_hover_preview", { path: videoPath })
+    .then((previewFilePath) => {
+      const url = convertFileSrc(previewFilePath);
+      setBoundedHoverPreviewCache(videoPath, url);
+      hoverPreviewInflight.delete(videoPath);
+      return url;
+    })
+    .catch((err) => {
+      hoverPreviewInflight.delete(videoPath);
+      throw err;
+    });
+
+  hoverPreviewInflight.set(videoPath, promise);
+  return promise;
+}
+
 interface MediaThumbProps {
   item: MediaItem;
   className?: string;
@@ -77,12 +136,41 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
   );
   const [failed, setFailed] = useState<boolean>(false);
   const [visible, setVisible] = useState<boolean>(false);
+  const [hovered, setHovered] = useState<boolean>(false);
+  const [hoverVideoUrl, setHoverVideoUrl] = useState<string | null>(null);
+  const [hoverVideoLoading, setHoverVideoLoading] = useState<boolean>(false);
+  const [hoverVideoFailed, setHoverVideoFailed] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const hoveredRef = useRef<boolean>(false);
+
+  const normRot = normalizeRotation(item.rotation);
+  const isRotatedSideways = normRot === 90 || normRot === 270;
+  const mediaCssTransform = buildCssTransform(normRot, item.flip_h, item.flip_v);
 
   useEffect(() => {
     setSrc(sourcePath ? thumbUrlCache.get(sourcePath) ?? null : null);
     setFailed(false);
+    hoveredRef.current = false;
+    setHovered(false);
+    setHoverVideoUrl(null);
+    setHoverVideoLoading(false);
+    setHoverVideoFailed(false);
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
   }, [sourcePath]);
+
+  useEffect(() => {
+    return () => {
+      hoveredRef.current = false;
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!sourcePath || src || failed) return;
@@ -125,42 +213,127 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
     };
   }, [visible, sourcePath, isRaw, isVideo, src, failed]);
 
+  const showHoverVideo = Boolean(isVideo && hovered && hoverVideoUrl && !hoverVideoFailed);
+
   return (
     <div
       ref={containerRef}
+      onMouseEnter={() => {
+        if (!isVideo || !sourcePath) return;
+        hoveredRef.current = true;
+        setHovered(true);
+        const cached = hoverPreviewUrlCache.get(sourcePath);
+        if (cached) {
+          setHoverVideoUrl(cached);
+          return;
+        }
+        if (hoverTimerRef.current !== null) {
+          window.clearTimeout(hoverTimerRef.current);
+        }
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
+          if (!hoveredRef.current) return;
+          setHoverVideoLoading(true);
+          fetchHoverPreviewUrl(sourcePath)
+            .then((url) => {
+              if (hoveredRef.current) {
+                setHoverVideoUrl(url);
+              }
+            })
+            .catch(() => {
+              if (hoveredRef.current) {
+                setHoverVideoFailed(true);
+              }
+            })
+            .finally(() => {
+              if (hoveredRef.current) {
+                setHoverVideoLoading(false);
+              }
+            });
+        }, 220);
+      }}
+      onMouseLeave={() => {
+        if (!isVideo) return;
+        hoveredRef.current = false;
+        setHovered(false);
+        setHoverVideoFailed(false);
+        setHoverVideoLoading(false);
+        if (hoverTimerRef.current !== null) {
+          window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+      }}
       className={`relative w-full h-full flex items-center justify-center bg-[var(--cds-surface-canvas)] ${className}`}
     >
-      {src ? (
-        <>
-          <img
-            src={src}
-            alt={item.base_name}
-            decoding="async"
-            draggable={false}
-            className="w-full h-full object-cover"
-          />
-          {isVideo && (
-            <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <span className="w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white shadow">
-                <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
+      <div
+        className="relative w-full h-full flex items-center justify-center overflow-hidden"
+        style={isRotatedSideways ? { containerType: "size" } : undefined}
+      >
+        {src ? (
+          <>
+            <img
+              src={src}
+              alt={item.base_name}
+              decoding="async"
+              draggable={false}
+              style={{
+                transform: mediaCssTransform,
+                ...(isRotatedSideways
+                  ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
+                  : undefined),
+              }}
+              className={`${
+                isRotatedSideways ? "object-contain" : "w-full h-full object-cover"
+              } ${showHoverVideo ? "opacity-0" : ""}`}
+            />
+            {isVideo && !showHoverVideo && (
+              <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <span className="w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm border border-white/20 flex items-center justify-center text-white shadow">
+                  {hoverVideoLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-white" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
+                  )}
+                </span>
               </span>
-            </span>
-          )}
-        </>
-      ) : isVideo ? (
-        <div className="flex flex-col items-center justify-center gap-1 text-[var(--cds-text-muted)]">
-          {visible && !failed ? (
-            <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
-          ) : (
-            <Film className="w-6 h-6 text-[var(--cds-text-secondary)]" />
-          )}
-          <span className="text-[12px] font-mono">VIDEO</span>
-        </div>
-      ) : visible && !failed ? (
-        <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
-      ) : (
-        <ImageIcon className="w-5 h-5 text-[var(--cds-text-muted)]" />
-      )}
+            )}
+          </>
+        ) : isVideo ? (
+          <div className="flex flex-col items-center justify-center gap-1 text-[var(--cds-text-muted)]">
+            {visible && !failed ? (
+              <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
+            ) : (
+              <Film className="w-6 h-6 text-[var(--cds-text-secondary)]" />
+            )}
+            <span className="text-[12px] font-mono">VIDEO</span>
+          </div>
+        ) : visible && !failed ? (
+          <Loader2 className="w-4 h-4 text-[var(--cds-text-accent)] animate-spin" />
+        ) : (
+          <ImageIcon className="w-5 h-5 text-[var(--cds-text-muted)]" />
+        )}
+        {showHoverVideo && hoverVideoUrl && (
+          <video
+            src={hoverVideoUrl}
+            poster={src ?? undefined}
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="auto"
+            onError={() => setHoverVideoFailed(true)}
+            style={{
+              transform: mediaCssTransform,
+              ...(isRotatedSideways
+                ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
+                : undefined),
+            }}
+            className={`absolute inset-0 m-auto pointer-events-none ${
+              isRotatedSideways ? "object-contain" : "w-full h-full object-cover"
+            }`}
+          />
+        )}
+      </div>
     </div>
   );
 }

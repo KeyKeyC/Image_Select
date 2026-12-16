@@ -27,7 +27,9 @@ const GROUPS = [
       { keys: ["Tab"], desc: "开关沉浸式「客户选片模式」" },
       { keys: ["Z", "L", "K"], desc: "光标缩放 (Z)、悬停放大镜 (L)、1:1 焦点特写 (K)" },
       { keys: ["F", "J", "E"], desc: "合焦辅助 (F)、过曝斑马纹 (J)、暗部提亮 (E)" },
+      { keys: ["R", "Shift + R"], desc: "顺时针 / 逆时针旋转 90°（无损）" },
       { keys: ["Alt + 拖拽"], desc: "并排对比模式下独立微调单张构图对齐" },
+      { keys: ["点击 + Enter"], desc: "并排对比选中最佳一张，保留所选并去除其余" },
     ],
   },
   {
@@ -36,7 +38,7 @@ const GROUPS = [
       { keys: [`${MOD_KEY} + 点击`], desc: "增减多选（网格与胶片条通用）" },
       { keys: ["Shift + 点击"], desc: "连续范围多选" },
       { keys: [`${MOD_KEY} + A`], desc: "全选当前筛选结果" },
-      { keys: ["Esc"], desc: "退出客户模式 / 取消多选 / 复位放大" },
+      { keys: ["Esc"], desc: "退出客户模式 / 取消多选 / 还原放大 / 返回网格或对比" },
       { keys: [`${MOD_KEY} + C`], desc: "复制选中文件到系统剪贴板" },
       { keys: ["Space"], desc: "播放 / 暂停视频" },
     ],

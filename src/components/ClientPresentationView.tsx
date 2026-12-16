@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, Heart, Loader2, LogOut, ZoomIn, ZoomOut } from "lucide-react";
 import type { MediaItem, MediaStatus } from "../types";
+import { buildCssTransform, normalizeRotation } from "../utils/transform";
 
 interface ClientPresentationViewProps {
   items: MediaItem[];
@@ -200,25 +201,46 @@ export function ClientPresentationView({
               key={activeItem.id}
               src={previewSrc}
               controls
+              style={{
+                transform: buildCssTransform(activeItem.rotation, activeItem.flip_h, activeItem.flip_v),
+              }}
               className="max-h-full max-w-full rounded-lg shadow-2xl outline-none"
             />
           ) : (
             <p className="text-xs text-white/50">视频无法加载</p>
           )
         ) : previewSrc ? (
-          <img
-            ref={imgRef}
-            src={previewSrc}
-            alt="客户预览"
-            draggable={false}
-            style={{
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
-              transition: dragging
-                ? "none"
-                : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
-            }}
-            className="max-h-full max-w-full object-contain rounded-sm shadow-2xl pointer-events-none"
-          />
+          (() => {
+            const normRot = normalizeRotation(activeItem.rotation);
+            const isSideways = normRot === 90 || normRot === 270;
+            const mediaTransform = buildCssTransform(normRot, activeItem.flip_h, activeItem.flip_v);
+            return (
+              <div
+                style={{
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
+                  transition: dragging
+                    ? "none"
+                    : "transform 160ms cubic-bezier(0.16, 1, 0.3, 1)",
+                  ...(isSideways ? { containerType: "size" } : undefined),
+                }}
+                className="w-full h-full flex items-center justify-center pointer-events-none"
+              >
+                <img
+                  ref={imgRef}
+                  src={previewSrc}
+                  alt="客户预览"
+                  draggable={false}
+                  style={{
+                    transform: mediaTransform,
+                    ...(isSideways
+                      ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
+                      : undefined),
+                  }}
+                  className="max-h-full max-w-full object-contain rounded-sm shadow-2xl pointer-events-none"
+                />
+              </div>
+            );
+          })()
         ) : (
           <div className="flex flex-col items-center gap-2 text-white/60 text-xs">
             <Loader2 className="w-6 h-6 text-[var(--cds-text-accent)] animate-spin" />

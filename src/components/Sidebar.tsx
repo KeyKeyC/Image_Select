@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -8,7 +9,9 @@ import {
   Film,
   Folder,
   FolderKanban,
+  FolderOpen,
   FolderPlus,
+  FolderSearch,
   HardDrive,
   History,
   Image as ImageIcon,
@@ -21,14 +24,35 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  ActiveSubdirNode,
   CacheStats,
   ColorLabel,
   HistoryEntry,
   MediaTypeFilter,
   Project,
   StatusFilter,
+  SubdirEntry,
+  SubdirFilter,
 } from "../types";
 import { COLOR_LABELS } from "../utils/labels";
+import { HorizontalSectionResizer } from "./ResizeHandle";
+
+const SB_PROJECTS_H_KEY = "image_select_sb_projects_h";
+const SB_HISTORY_H_KEY = "image_select_sb_history_h";
+const SB_SUBDIRS_H_KEY = "image_select_sb_subdirs_h";
+const SB_TAGS_H_KEY = "image_select_sb_tags_h";
+
+function readSavedPx(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const val = Number(localStorage.getItem(key));
+    if (Number.isFinite(val) && val >= min && val <= max) return val;
+  } catch {}
+  return fallback;
+}
+
+function clampPx(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(v)));
+}
 
 interface SidebarProps {
   typeFilter: MediaTypeFilter;
@@ -70,6 +94,16 @@ interface SidebarProps {
   history: HistoryEntry[];
   onOpenFolder: (path: string) => void;
   onOpenProject: (projectId: string) => void;
+  onOpenProjectSubdir?: (projectId: string, subdirPath: string) => void;
+  subdirFilter?: SubdirFilter | null;
+  onSelectSubdirFilter?: (filter: SubdirFilter | null) => void;
+  projectSubdirsMap?: Record<string, SubdirEntry[]>;
+  liveSubdirStatsMap?: Record<
+    string,
+    { total: number; reviewed: number; kept: number; direct: number }
+  >;
+  activeSubdirs?: ActiveSubdirNode[];
+  allItemsCount?: number;
   onCreateProject: (name: string) => void;
   onUpdateProjectMeta: (projectId: string, name: string, note: string) => void;
   onDeleteProject: (projectId: string) => void;
@@ -78,6 +112,9 @@ interface SidebarProps {
   onRemoveFolderFromProject: (projectId: string, folderPath: string) => void;
   onUpdateHistoryNote: (path: string, note: string) => void;
   onRemoveHistoryEntry: (path: string) => void;
+  missingPaths?: Set<string>;
+  onRelocateFolder?: (path: string, projectId?: string | null) => void;
+  width?: number;
 }
 
 function formatMb(bytes: number): string {
@@ -86,13 +123,52 @@ function formatMb(bytes: number): string {
 }
 
 function normPath(p: string): string {
-  return p.replace(/[\\/]+$/, "").toLowerCase();
+  return p.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 function folderBaseName(p: string): string {
   const cleaned = p.replace(/[\\/]+$/, "");
   const parts = cleaned.split(/[\\/]/);
   return parts[parts.length - 1] || p;
+}
+
+function filterVisibleSubdirNodes<
+  T extends { path: string; depth: number; exact?: boolean }
+>(
+  items: T[],
+  collapsedMap: Record<string, boolean>,
+  keyPrefix: string
+): Array<{
+  node: T;
+  collapseKey: string;
+  hasChildren: boolean;
+  isCollapsed: boolean;
+}> {
+  const out: Array<{
+    node: T;
+    collapseKey: string;
+    hasChildren: boolean;
+    isCollapsed: boolean;
+  }> = [];
+  let hiddenUnderDepth: number | null = null;
+  for (let i = 0; i < items.length; i++) {
+    const node = items[i];
+    if (hiddenUnderDepth !== null) {
+      if (node.depth > hiddenUnderDepth) {
+        continue;
+      }
+      hiddenUnderDepth = null;
+    }
+    const next = items[i + 1];
+    const hasChildren = Boolean(!node.exact && next && next.depth > node.depth);
+    const collapseKey = `${keyPrefix}::${normPath(node.path)}`;
+    const isCollapsed = hasChildren && Boolean(collapsedMap[collapseKey]);
+    if (isCollapsed) {
+      hiddenUnderDepth = node.depth;
+    }
+    out.push({ node, collapseKey, hasChildren, isCollapsed });
+  }
+  return out;
 }
 
 export function Sidebar({
@@ -127,6 +203,13 @@ export function Sidebar({
   history,
   onOpenFolder,
   onOpenProject,
+  onOpenProjectSubdir,
+  subdirFilter,
+  onSelectSubdirFilter,
+  projectSubdirsMap,
+  liveSubdirStatsMap,
+  activeSubdirs,
+  allItemsCount,
   onCreateProject,
   onUpdateProjectMeta,
   onDeleteProject,
@@ -135,10 +218,72 @@ export function Sidebar({
   onRemoveFolderFromProject,
   onUpdateHistoryNote,
   onRemoveHistoryEntry,
+  missingPaths,
+  onRelocateFolder,
+  width = 296,
 }: SidebarProps) {
   const [projectsExpanded, setProjectsExpanded] = useState(true);
   const [historyExpanded, setHistoryExpanded] = useState(true);
+  const [subdirsExpanded, setSubdirsExpanded] = useState(true);
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
+  const [expandedProjFolderKeys, setExpandedProjFolderKeys] = useState<Record<string, boolean>>({});
+  const [collapsedSubdirKeys, setCollapsedSubdirKeys] = useState<Record<string, boolean>>({});
+
+  const [projectsHeight, setProjectsHeight] = useState<number>(() =>
+    readSavedPx(SB_PROJECTS_H_KEY, 320, 88, 680)
+  );
+  const [historyHeight, setHistoryHeight] = useState<number>(() =>
+    readSavedPx(SB_HISTORY_H_KEY, 180, 72, 520)
+  );
+  const [subdirsHeight, setSubdirsHeight] = useState<number>(() =>
+    readSavedPx(SB_SUBDIRS_H_KEY, 220, 84, 560)
+  );
+  const [tagsHeight, setTagsHeight] = useState<number>(() =>
+    readSavedPx(SB_TAGS_H_KEY, 180, 68, 420)
+  );
+
+  const projectsListRef = useRef<HTMLDivElement | null>(null);
+  const historyListRef = useRef<HTMLDivElement | null>(null);
+  const subdirsListRef = useRef<HTMLDivElement | null>(null);
+  const tagsListRef = useRef<HTMLDivElement | null>(null);
+
+  const dragStartProjectsH = useRef<number>(projectsHeight);
+  const dragStartProjectsCollapsed = useRef<boolean>(false);
+  const dragStartHistoryH = useRef<number>(historyHeight);
+  const dragStartHistoryCollapsed = useRef<boolean>(false);
+  const dragStartSubdirsH = useRef<number>(subdirsHeight);
+  const dragStartSubdirsCollapsed = useRef<boolean>(false);
+  const dragStartTagsH = useRef<number>(tagsHeight);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_PROJECTS_H_KEY, String(projectsHeight));
+    } catch {}
+  }, [projectsHeight]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_HISTORY_H_KEY, String(historyHeight));
+    } catch {}
+  }, [historyHeight]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_SUBDIRS_H_KEY, String(subdirsHeight));
+    } catch {}
+  }, [subdirsHeight]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_TAGS_H_KEY, String(tagsHeight));
+    } catch {}
+  }, [tagsHeight]);
+
+  const maxIndent = Math.max(36, Math.floor(width * 0.24));
+
+  const toggleSubdirCollapse = (key: string) => {
+    setCollapsedSubdirKeys((prev) => ({
+      ...prev,
+      [key]: !prev[key],
+    }));
+  };
 
   // Create project inline input
   const [creatingProject, setCreatingProject] = useState(false);
@@ -174,12 +319,11 @@ export function Sidebar({
   const toggleProjectExpand = (id: string) => {
     setExpandedProjectIds((prev) => ({
       ...prev,
-      [id]: prev[id] === undefined ? false : !prev[id],
+      [id]: !prev[id],
     }));
   };
 
-  const isProjectExpanded = (id: string) =>
-    expandedProjectIds[id] === undefined ? true : expandedProjectIds[id];
+  const isProjectExpanded = (id: string) => Boolean(expandedProjectIds[id]);
 
   const handleCreateSubmit = () => {
     const trimmed = newProjectName.trim();
@@ -228,8 +372,11 @@ export function Sidebar({
     <aside
       data-cds="Aside"
       data-tour="sidebar"
-      style={{ borderRightWidth: "var(--cds-ring-hairline)" }}
-      className="cds-scroll-fade-y bg-surface-1 w-[282px] shrink-0 h-full border-r border-[var(--cds-border)] py-4 px-3 flex flex-col gap-5 overflow-y-auto"
+      style={{
+        width: `${width}px`,
+        borderRightWidth: "var(--cds-ring-hairline)",
+      }}
+      className="cds-scroll-fade-y bg-surface-1 shrink-0 min-w-0 h-full border-r border-[var(--cds-border)] py-4 px-3 flex flex-col gap-3.5 overflow-y-auto overflow-x-hidden"
     >
       {/* Projects Section */}
       <div className="space-y-1.5">
@@ -310,7 +457,11 @@ export function Sidebar({
         )}
 
         {projectsExpanded && (
-          <div className="space-y-1.5 max-h-[172px] overflow-y-auto pr-0.5">
+          <div
+            ref={projectsListRef}
+            style={{ maxHeight: `${projectsHeight}px` }}
+            className="space-y-1.5 overflow-y-auto pr-0.5"
+          >
             {projects.length === 0 && !creatingProject ? (
               <p className="px-2.5 py-1 text-[12.5px] text-[var(--cds-text-muted)] leading-relaxed">
                 点击“新建”创建项目，可组合多个文件夹合并审片。
@@ -323,12 +474,16 @@ export function Sidebar({
 
                 let projTotal = 0;
                 let projReviewed = 0;
+                let projSubdirCount = 0;
                 for (const f of proj.folders) {
-                  const h = historyMap.get(normPath(f.path));
+                  const fn = normPath(f.path);
+                  const h = historyMap.get(fn);
                   if (h) {
                     projTotal += h.total;
                     projReviewed += h.reviewed;
                   }
+                  const subs = projectSubdirsMap?.[fn] ?? [];
+                  projSubdirCount += subs.length;
                 }
 
                 const canQuickAddCurrent =
@@ -443,11 +598,12 @@ export function Sidebar({
                             <div className="text-[12px] text-[var(--cds-text-muted)] truncate tabular-nums">
                               {proj.note ? `${proj.note} · ` : ""}
                               {proj.folders.length} 目录
+                              {projSubdirCount > 0 ? ` · ${projSubdirCount} 子目录` : ""}
                               {projTotal > 0 ? ` · ${projReviewed}/${projTotal}` : ""}
                             </div>
                           </div>
                         </button>
-                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        <div className="hidden group-hover:flex group-focus-within:flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
                             onClick={() => onAddFolderToProject(proj.id)}
@@ -488,7 +644,17 @@ export function Sidebar({
                           const fKey = `${proj.id}::${pfNorm}`;
                           const isEditingF = editingFolderKey === fKey;
                           const isFolderActive = activeSingleNorm === pfNorm;
+                          const isFilteredToThisPf = Boolean(
+                            isActiveProj &&
+                              subdirFilter &&
+                              !subdirFilter.exact &&
+                              normPath(subdirFilter.path) === pfNorm
+                          );
+                          const isHighlightedPf = isFolderActive || isFilteredToThisPf;
+                          const subList = projectSubdirsMap?.[pfNorm] ?? [];
+                          const isPfSubExpanded = Boolean(expandedProjFolderKeys[fKey]);
                           const hEntry = historyMap.get(pfNorm);
+                          const isMissing = missingPaths?.has(pfNorm) ?? false;
                           const baseName = folderBaseName(pf.path);
                           const displayLabel = pf.note.trim() || baseName;
                           const pct =
@@ -519,8 +685,8 @@ export function Sidebar({
                                     placeholder={`备注名 (原目录: ${baseName})`}
                                     className="w-full h-7 px-2 rounded bg-[var(--cds-surface-3)] text-[12.5px] text-[var(--cds-text-primary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                                   />
-                                  <div className="flex items-center justify-between text-[12px]">
-                                    <span className="text-[var(--cds-text-muted)] truncate max-w-[100px]">
+                                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                                    <span className="text-[var(--cds-text-muted)] truncate flex-1 min-w-0">
                                       原: {baseName}
                                     </span>
                                     <div className="flex gap-1">
@@ -545,66 +711,227 @@ export function Sidebar({
                                   </div>
                                 </div>
                               ) : (
-                                <div
-                                  className={`group/item rounded-lg px-1.5 py-1 flex items-center gap-1 ${
-                                    isFolderActive
-                                      ? "bg-[var(--cds-surface-2)] text-[var(--cds-text-primary)]"
-                                      : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)]"
-                                  }`}
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => onOpenFolder(pf.path)}
-                                    className="flex-1 min-w-0 text-left flex items-start gap-1.5 cursor-pointer"
-                                    title={`${pf.path}${pf.note ? `\n备注: ${pf.note}` : ""}`}
+                                <>
+                                  <div
+                                    className={`group/item rounded-lg px-1.5 py-1 flex items-center gap-1 ${
+                                      isHighlightedPf
+                                        ? "bg-[var(--cds-surface-2)] text-[var(--cds-text-primary)]"
+                                        : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)]"
+                                    }`}
                                   >
-                                    <Folder className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
-                                    <div className="min-w-0 flex-1">
-                                      <div className="text-[13px] font-medium truncate leading-snug">
-                                        {displayLabel}
-                                      </div>
-                                      <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-muted)] truncate">
-                                        {pf.note.trim() && (
-                                          <span className="truncate text-[var(--cds-text-muted)]">[{baseName}]</span>
+                                    {subList.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedProjFolderKeys((prev) => ({
+                                            ...prev,
+                                            [fKey]: !prev[fKey],
+                                          }))
+                                        }
+                                        className="w-4 h-5 shrink-0 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                                        title={isPfSubExpanded ? "折叠子目录" : "展开子目录"}
+                                      >
+                                        {isPfSubExpanded ? (
+                                          <ChevronDown className="w-3 h-3" />
+                                        ) : (
+                                          <ChevronRight className="w-3 h-3" />
                                         )}
-                                        {hEntry && hEntry.total > 0 && (
-                                          <span className="font-mono tabular-nums shrink-0">
-                                            {hEntry.reviewed}/{hEntry.total} · ✓{hEntry.kept}
-                                          </span>
-                                        )}
-                                      </div>
-                                      {hEntry && hEntry.total > 0 && (
-                                        <div className="mt-0.5 h-[2px] w-full rounded-full bg-[var(--cds-alpha-2)] overflow-hidden">
-                                          <div
-                                            className="h-full bg-emerald-500 rounded-full transition-all"
-                                            style={{ width: `${pct}%` }}
-                                          />
-                                        </div>
-                                      )}
-                                    </div>
-                                  </button>
-                                  <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover/item:opacity-100 focus-within:opacity-100 transition-opacity">
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        setEditingFolderKey(fKey);
-                                        setEditFolderNote(pf.note);
+                                        if (isActiveProj) {
+                                          if (proj.folders.length > 1) {
+                                            onSelectSubdirFilter?.(
+                                              isFilteredToThisPf
+                                                ? null
+                                                : { path: pf.path, exact: false }
+                                            );
+                                          } else {
+                                            onSelectSubdirFilter?.(null);
+                                          }
+                                        } else {
+                                          onOpenFolder(pf.path);
+                                        }
                                       }}
-                                      className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
-                                      title="修改文件夹备注（不修改原文件夹名称）"
+                                      className="flex-1 min-w-0 text-left flex items-start gap-1.5 cursor-pointer"
+                                      title={
+                                        isMissing
+                                          ? `${pf.path}\n⚠ 原路径已移动或失效，点击重新选择文件夹`
+                                          : `${pf.path}${pf.note ? `\n备注: ${pf.note}` : ""}${
+                                              subList.length > 0 ? `\n含 ${subList.length} 个子目录` : ""
+                                            }`
+                                      }
                                     >
-                                      <Pencil className="w-3 h-3" />
+                                      {isMissing ? (
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--cds-status-warn)]" />
+                                      ) : (
+                                        <Folder className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-400" />
+                                      )}
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1 min-w-0">
+                                          <span className="text-[13px] font-medium truncate leading-snug">
+                                            {displayLabel}
+                                          </span>
+                                          {isMissing && (
+                                            <span className="shrink-0 px-1.5 py-0.5 rounded text-[10.5px] font-medium bg-[var(--cds-status-warn-bg)] text-[var(--cds-status-warn)]">
+                                              路径失效
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-muted)] truncate">
+                                          {pf.note.trim() && (
+                                            <span className="truncate text-[var(--cds-text-muted)]">[{baseName}]</span>
+                                          )}
+                                          {hEntry && hEntry.total > 0 && (
+                                            <span className="font-mono tabular-nums shrink-0">
+                                              {hEntry.reviewed}/{hEntry.total} · ✓{hEntry.kept}
+                                            </span>
+                                          )}
+                                        </div>
+                                        {hEntry && hEntry.total > 0 && (
+                                          <div className="mt-0.5 h-[2px] w-full rounded-full bg-[var(--cds-alpha-2)] overflow-hidden">
+                                            <div
+                                              className="h-full bg-emerald-500 rounded-full transition-all"
+                                              style={{ width: `${pct}%` }}
+                                            />
+                                          </div>
+                                        )}
+                                      </div>
                                     </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => onRemoveFolderFromProject(proj.id, pf.path)}
-                                      className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-status-reject)] hover:bg-[var(--cds-status-reject-bg)] cursor-pointer"
-                                      title="从项目中移出"
-                                    >
-                                      <X className="w-3 h-3" />
-                                    </button>
+                                    <div className="hidden group-hover/item:flex group-focus-within/item:flex shrink-0 items-center gap-0.5">
+                                      {isMissing && onRelocateFolder && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onRelocateFolder(pf.path, proj.id)}
+                                          className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-status-warn)] hover:bg-[var(--cds-status-warn-bg)] cursor-pointer"
+                                          title="重新定位已移动的文件夹"
+                                        >
+                                          <FolderSearch className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingFolderKey(fKey);
+                                          setEditFolderNote(pf.note);
+                                        }}
+                                        className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                                        title="修改文件夹备注（不修改原文件夹名称）"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => onRemoveFolderFromProject(proj.id, pf.path)}
+                                        className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-status-reject)] hover:bg-[var(--cds-status-reject-bg)] cursor-pointer"
+                                        title="从项目中移出"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
                                   </div>
-                                </div>
+
+                                  {subList.length > 0 && isPfSubExpanded && (
+                                    <div className="ml-3 pl-2 border-l border-[var(--cds-alpha-2)] space-y-0.5 mt-0.5">
+                                      {filterVisibleSubdirNodes(
+                                        subList,
+                                        collapsedSubdirKeys,
+                                        fKey
+                                      ).map(({ node: sub, collapseKey, hasChildren, isCollapsed }) => {
+                                        const subNorm = normPath(sub.path);
+                                        const liveStat = isActiveProj
+                                          ? liveSubdirStatsMap?.[subNorm]
+                                          : undefined;
+                                        const subTotal = liveStat
+                                          ? liveStat.total
+                                          : sub.total_count;
+                                        const subReviewed = liveStat ? liveStat.reviewed : 0;
+                                        const subPct =
+                                          subTotal > 0 && subReviewed > 0
+                                            ? Math.round((subReviewed / subTotal) * 100)
+                                            : 0;
+                                        const isSubActive = Boolean(
+                                          isActiveProj &&
+                                            subdirFilter &&
+                                            !subdirFilter.exact &&
+                                            normPath(subdirFilter.path) === subNorm
+                                        );
+                                        const indentPx = Math.min((sub.depth - 1) * 12, maxIndent);
+
+                                        return (
+                                          <div
+                                            key={sub.path}
+                                            style={{ paddingLeft: `${indentPx + 2}px` }}
+                                            className={`w-full rounded-md flex items-center gap-0.5 transition-colors ${
+                                              isSubActive
+                                                ? "bg-[var(--cds-accent-subtle)] text-[var(--cds-text-accent)] font-medium"
+                                                : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] hover:text-[var(--cds-text-primary)]"
+                                            }`}
+                                          >
+                                            {hasChildren ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => toggleSubdirCollapse(collapseKey)}
+                                                className="w-4 h-5 shrink-0 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                                                title={isCollapsed ? "展开子目录" : "收起子目录"}
+                                              >
+                                                {isCollapsed ? (
+                                                  <ChevronRight className="w-3 h-3" />
+                                                ) : (
+                                                  <ChevronDown className="w-3 h-3" />
+                                                )}
+                                              </button>
+                                            ) : (
+                                              <span className="w-4 shrink-0" />
+                                            )}
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onOpenProjectSubdir
+                                                  ? onOpenProjectSubdir(proj.id, sub.path)
+                                                  : onOpenFolder(sub.path)
+                                              }
+                                              className="flex-1 min-w-0 pr-1.5 py-1 text-left flex items-center justify-between gap-1.5 cursor-pointer"
+                                              title={`${sub.path}\n${
+                                                liveStat
+                                                  ? `已审 ${liveStat.reviewed}/${liveStat.total} · ✓${liveStat.kept}`
+                                                  : `共 ${sub.total_count} 项素材（点击直接进入该子目录审片）`
+                                              }`}
+                                            >
+                                              <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                                                {isSubActive ? (
+                                                  <FolderOpen className="w-3 h-3 shrink-0 text-[var(--cds-text-accent)]" />
+                                                ) : (
+                                                  <Folder className="w-3 h-3 shrink-0 text-[var(--cds-text-muted)]" />
+                                                )}
+                                                <span className="text-[12px] truncate">
+                                                  {sub.name}
+                                                </span>
+                                              </span>
+                                              <span className="shrink-0 flex items-center gap-1.5">
+                                                {subPct > 0 && width >= 252 && (
+                                                  <span className="w-5 h-[2px] rounded-full bg-[var(--cds-alpha-2)] overflow-hidden">
+                                                    <span
+                                                      className="block h-full bg-emerald-500 rounded-full"
+                                                      style={{ width: `${subPct}%` }}
+                                                    />
+                                                  </span>
+                                                )}
+                                                <span className="font-mono text-[11px] tabular-nums text-[var(--cds-text-muted)]">
+                                                  {liveStat && liveStat.reviewed > 0
+                                                    ? `${liveStat.reviewed}/${subTotal}`
+                                                    : subTotal}
+                                                </span>
+                                              </span>
+                                            </button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </>
                               )}
                             </div>
                           );
@@ -638,6 +965,34 @@ export function Sidebar({
             )}
           </div>
         )}
+        <HorizontalSectionResizer
+          ariaLabel="调整项目板块高度"
+          title="上下拖动调整“项目”区域高度（双击还原默认）"
+          onDragStart={() => {
+            dragStartProjectsCollapsed.current = !projectsExpanded;
+            if (!projectsExpanded) {
+              dragStartProjectsH.current = 88;
+            } else {
+              const measured = projectsListRef.current?.clientHeight ?? projectsHeight;
+              dragStartProjectsH.current = Math.min(projectsHeight, Math.max(88, measured));
+            }
+          }}
+          onDragDelta={(dy) => {
+            if (dragStartProjectsCollapsed.current) {
+              if (dy > 6) {
+                dragStartProjectsCollapsed.current = false;
+                setProjectsExpanded(true);
+                setProjectsHeight(clampPx(88 + dy, 88, 680));
+              }
+              return;
+            }
+            setProjectsHeight(clampPx(dragStartProjectsH.current + dy, 88, 680));
+          }}
+          onReset={() => {
+            setProjectsExpanded(true);
+            setProjectsHeight(320);
+          }}
+        />
       </div>
 
       {/* History Folders Section */}
@@ -662,7 +1017,11 @@ export function Sidebar({
         </div>
 
         {historyExpanded && (
-          <div className="space-y-1.5 max-h-[168px] overflow-y-auto pr-0.5 pb-1">
+          <div
+            ref={historyListRef}
+            style={{ maxHeight: `${historyHeight}px` }}
+            className="space-y-1.5 overflow-y-auto pr-0.5 pb-1"
+          >
             {history.length === 0 ? (
               <p className="px-2.5 py-1 text-[12.5px] text-[var(--cds-text-muted)] leading-relaxed">
                 打开文件夹审片后会自动保存进度到此处。
@@ -671,6 +1030,7 @@ export function Sidebar({
               history.map((entry) => {
                 const hNorm = normPath(entry.path);
                 const isActiveH = activeSingleNorm === hNorm;
+                const isMissing = missingPaths?.has(hNorm) ?? false;
                 const isEditingH = editingHistoryPath === entry.path;
                 const isAssigning = assigningHistoryPath === entry.path;
                 const baseName = folderBaseName(entry.path);
@@ -701,8 +1061,8 @@ export function Sidebar({
                           placeholder={`备注名 (原目录: ${baseName})`}
                           className="w-full h-7 px-2 rounded bg-[var(--cds-surface-3)] text-[12.5px] text-[var(--cds-text-primary)] border border-[var(--cds-border)] focus:border-[var(--cds-fill-accent)] focus:outline-none"
                         />
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="text-[var(--cds-text-muted)] truncate max-w-[105px]">
+                        <div className="flex items-center justify-between gap-2 text-[12px]">
+                          <span className="text-[var(--cds-text-muted)] truncate flex-1 min-w-0">
                             原: {baseName}
                           </span>
                           <div className="flex gap-1">
@@ -739,16 +1099,31 @@ export function Sidebar({
                           type="button"
                           onClick={() => onOpenFolder(entry.path)}
                           className="flex-1 min-w-0 text-left flex items-start gap-1.5 cursor-pointer"
-                          title={`${entry.path}${entry.note ? `\n备注: ${entry.note}` : ""}`}
+                          title={
+                            isMissing
+                              ? `${entry.path}\n⚠ 原路径已移动或失效，点击重新选择文件夹`
+                              : `${entry.path}${entry.note ? `\n备注: ${entry.note}` : ""}`
+                          }
                         >
-                          <Folder
-                            className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                              isActiveH ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"
-                            }`}
-                          />
+                          {isMissing ? (
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--cds-status-warn)]" />
+                          ) : (
+                            <Folder
+                              className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                                isActiveH ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"
+                              }`}
+                            />
+                          )}
                           <div className="min-w-0 flex-1">
-                            <div className="text-[13.5px] font-medium truncate leading-snug">
-                              {displayLabel}
+                            <div className="flex items-center gap-1 min-w-0">
+                              <span className="text-[13.5px] font-medium truncate leading-snug">
+                                {displayLabel}
+                              </span>
+                              {isMissing && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded text-[10.5px] font-medium bg-[var(--cds-status-warn-bg)] text-[var(--cds-status-warn)]">
+                                  路径失效
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-muted)] truncate mt-0.5">
                               {entry.note.trim() && (
@@ -770,7 +1145,17 @@ export function Sidebar({
                             )}
                           </div>
                         </button>
-                        <div className="shrink-0 flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                        <div className="hidden group-hover:flex group-focus-within:flex shrink-0 items-center gap-0.5">
+                          {isMissing && onRelocateFolder && (
+                            <button
+                              type="button"
+                              onClick={() => onRelocateFolder(entry.path, null)}
+                              className="w-6 h-6 rounded-md flex items-center justify-center text-[var(--cds-status-warn)] hover:bg-[var(--cds-status-warn-bg)] cursor-pointer"
+                              title="重新定位已移动的文件夹"
+                            >
+                              <FolderSearch className="w-3 h-3" />
+                            </button>
+                          )}
                           {projects.length > 0 && (
                             <button
                               type="button"
@@ -836,10 +1221,248 @@ export function Sidebar({
             )}
           </div>
         )}
+        <HorizontalSectionResizer
+          ariaLabel="调整历史文件夹高度"
+          title="上下拖动调整“历史文件夹”区域高度（双击还原默认）"
+          onDragStart={() => {
+            dragStartHistoryCollapsed.current = !historyExpanded;
+            if (!historyExpanded) {
+              dragStartHistoryH.current = 72;
+            } else {
+              const measured = historyListRef.current?.clientHeight ?? historyHeight;
+              dragStartHistoryH.current = Math.min(historyHeight, Math.max(72, measured));
+            }
+          }}
+          onDragDelta={(dy) => {
+            if (dragStartHistoryCollapsed.current) {
+              if (dy > 6) {
+                dragStartHistoryCollapsed.current = false;
+                setHistoryExpanded(true);
+                setHistoryHeight(clampPx(72 + dy, 72, 520));
+              }
+              return;
+            }
+            setHistoryHeight(clampPx(dragStartHistoryH.current + dy, 72, 520));
+          }}
+          onReset={() => {
+            setHistoryExpanded(true);
+            setHistoryHeight(180);
+          }}
+        />
       </div>
 
+      {/* Active Folder Subdirectories Section */}
+      {(activeSubdirs?.length ?? 0) > 0 && (!activeProjectId || !projectsExpanded) && (() => {
+        const subList = activeSubdirs!;
+        const realCount = subList.filter((s) => !s.exact).length;
+        const fullCount = allItemsCount ?? stats.total;
+        const parentNodes = subList.filter(
+          (node, idx) =>
+            !node.exact &&
+            idx + 1 < subList.length &&
+            subList[idx + 1].depth > node.depth
+        );
+        const allActiveParentsCollapsed =
+          parentNodes.length > 0 &&
+          parentNodes.every(
+            (n) => collapsedSubdirKeys[`active::${normPath(n.path)}`]
+          );
+        const visibleActiveSubs = filterVisibleSubdirNodes(
+          subList,
+          collapsedSubdirKeys,
+          "active"
+        );
+        return (
+          <div className="space-y-1.5 pt-0.5">
+            <div className="px-1.5 flex items-center justify-between gap-1">
+              <button
+                type="button"
+                onClick={() => setSubdirsExpanded((v) => !v)}
+                className="flex items-center gap-1 min-w-0 text-[12px] font-semibold text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] tracking-wide cursor-pointer"
+              >
+                {subdirsExpanded ? (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">当前子目录</span>
+                <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums shrink-0">
+                  ({realCount > 0 ? realCount : subList.length})
+                </span>
+              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {subdirsExpanded && parentNodes.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCollapsedSubdirKeys((prev) => {
+                        const next = { ...prev };
+                        for (const p of parentNodes) {
+                          next[`active::${normPath(p.path)}`] = !allActiveParentsCollapsed;
+                        }
+                        return next;
+                      });
+                    }}
+                    className="text-[11.5px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer px-1"
+                  >
+                    {allActiveParentsCollapsed ? "全部展开" : "全部收起"}
+                  </button>
+                )}
+                {subdirFilter && onSelectSubdirFilter && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectSubdirFilter(null)}
+                    className="text-[12px] text-[var(--cds-text-accent)] hover:underline cursor-pointer px-1"
+                  >
+                    全部
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {subdirsExpanded && (
+              <div
+                ref={subdirsListRef}
+                style={{ maxHeight: `${subdirsHeight}px` }}
+                className="space-y-0.5 overflow-y-auto pr-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectSubdirFilter?.(null)}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between text-[13px] cursor-pointer transition-colors ${
+                    !subdirFilter
+                      ? "bg-[var(--cds-surface-2)] text-[var(--cds-text-primary)] font-medium"
+                      : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] hover:text-[var(--cds-text-primary)]"
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Layers
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        !subdirFilter
+                          ? "text-[var(--cds-text-accent)]"
+                          : "text-[var(--cds-text-muted)]"
+                      }`}
+                    />
+                    <span className="truncate">全部目录</span>
+                  </span>
+                  <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)]">
+                    {fullCount}
+                  </span>
+                </button>
+
+                {visibleActiveSubs.map(({ node, collapseKey, hasChildren, isCollapsed }) => {
+                  const nodeNorm = normPath(node.path);
+                  const isNodeActive = Boolean(
+                    subdirFilter &&
+                      Boolean(subdirFilter.exact) === Boolean(node.exact) &&
+                      normPath(subdirFilter.path) === nodeNorm
+                  );
+                  const indentPx = Math.min((node.depth - 1) * 12, maxIndent);
+                  const pct =
+                    node.total > 0 && node.reviewed > 0
+                      ? Math.round((node.reviewed / node.total) * 100)
+                      : 0;
+
+                  return (
+                    <div
+                      key={`${node.path}::${node.exact ? "exact" : "sub"}`}
+                      style={{ paddingLeft: `${indentPx + 4}px` }}
+                      className={`w-full rounded-lg flex items-center gap-0.5 transition-colors ${
+                        isNodeActive
+                          ? "bg-[var(--cds-accent-subtle)] text-[var(--cds-text-accent)] font-medium"
+                          : "text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-1)] hover:text-[var(--cds-text-primary)]"
+                      }`}
+                    >
+                      {hasChildren ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleSubdirCollapse(collapseKey)}
+                          className="w-4 h-6 shrink-0 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-2)] cursor-pointer"
+                          title={isCollapsed ? "展开子目录" : "收起子目录"}
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          )}
+                        </button>
+                      ) : (
+                        <span className="w-4 shrink-0" />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSelectSubdirFilter?.(
+                            isNodeActive
+                              ? null
+                              : { path: node.path, exact: Boolean(node.exact) }
+                          )
+                        }
+                        className="flex-1 min-w-0 pr-2.5 py-1.5 text-left flex items-center justify-between gap-1.5 text-[13px] cursor-pointer"
+                        title={`${node.path}\n已审 ${node.reviewed}/${node.total} · ✓${node.kept}`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                          {isNodeActive ? (
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[var(--cds-text-accent)]" />
+                          ) : (
+                            <Folder className="w-3.5 h-3.5 shrink-0 text-sky-400/80" />
+                          )}
+                          <span className="truncate">{node.name}</span>
+                        </span>
+                        <span className="shrink-0 flex items-center gap-1.5">
+                          {pct > 0 && width >= 252 && (
+                            <span className="w-5 h-[2px] rounded-full bg-[var(--cds-alpha-2)] overflow-hidden">
+                              <span
+                                className="block h-full bg-emerald-500 rounded-full"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </span>
+                          )}
+                          <span className="font-mono text-[11.5px] tabular-nums text-[var(--cds-text-muted)]">
+                            {node.reviewed > 0 ? `${node.reviewed}/${node.total}` : node.total}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <HorizontalSectionResizer
+              ariaLabel="调整当前子目录高度"
+              title="上下拖动调整“当前子目录”区域高度（双击还原默认）"
+              onDragStart={() => {
+                dragStartSubdirsCollapsed.current = !subdirsExpanded;
+                if (!subdirsExpanded) {
+                  dragStartSubdirsH.current = 84;
+                } else {
+                  const measured = subdirsListRef.current?.clientHeight ?? subdirsHeight;
+                  dragStartSubdirsH.current = Math.min(subdirsHeight, Math.max(84, measured));
+                }
+              }}
+              onDragDelta={(dy) => {
+                if (dragStartSubdirsCollapsed.current) {
+                  if (dy > 6) {
+                    dragStartSubdirsCollapsed.current = false;
+                    setSubdirsExpanded(true);
+                    setSubdirsHeight(clampPx(84 + dy, 84, 560));
+                  }
+                  return;
+                }
+                setSubdirsHeight(clampPx(dragStartSubdirsH.current + dy, 84, 560));
+              }}
+              onReset={() => {
+                setSubdirsExpanded(true);
+                setSubdirsHeight(220);
+              }}
+            />
+          </div>
+        );
+      })()}
+
       {/* Media Type Section */}
-      <div className="space-y-1 border-t border-[var(--cds-alpha-2)] pt-3.5">
+      <div className="space-y-1 pt-0.5">
         <div className="px-3 text-[12px] font-semibold text-[var(--cds-text-muted)] tracking-wide mb-1">
           媒体库
         </div>
@@ -917,10 +1540,10 @@ export function Sidebar({
               <button
                 type="button"
                 onClick={onTrashRejected}
-                className="cds-press w-full h-8.5 rounded-xl bg-[var(--cds-status-reject-bg)] hover:bg-rose-600 text-[var(--cds-status-reject)] hover:text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                className="cds-press w-full h-8.5 px-2.5 rounded-xl bg-[var(--cds-status-reject-bg)] hover:bg-rose-600 text-[var(--cds-status-reject)] hover:text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
-                <Trash2 className="w-4 h-4" />
-                清理已去除 ({stats.reject}) 移入回收站
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span className="truncate">清理已去除 ({stats.reject}) 移入回收站</span>
               </button>
             )}
           </div>
@@ -964,7 +1587,7 @@ export function Sidebar({
             ))}
           </div>
 
-          <div className="flex items-center gap-1 pt-0.5">
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
             <button
               type="button"
               onClick={() => setColorFilter("")}
@@ -1083,21 +1706,47 @@ export function Sidebar({
             在右侧面板按 T 添加标签，即可在此快速筛选调用。
           </p>
         ) : (
-          allTags.map((t) =>
-            navBtn(
-              tagFilter === t.name,
-              () => setTagFilter(tagFilter === t.name ? null : t.name),
-              <Tag className={`w-4 h-4 ${tagFilter === t.name ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
-              t.name,
-              t.count
-            )
-          )
+          <>
+            <div
+              ref={tagsListRef}
+              style={{ maxHeight: `${tagsHeight}px` }}
+              className="space-y-1 overflow-y-auto pr-0.5"
+            >
+              {allTags.map((t) =>
+                navBtn(
+                  tagFilter === t.name,
+                  () => setTagFilter(tagFilter === t.name ? null : t.name),
+                  <Tag className={`w-4 h-4 ${tagFilter === t.name ? "text-[var(--cds-text-accent)]" : "text-[var(--cds-text-muted)]"}`} />,
+                  t.name,
+                  t.count
+                )
+              )}
+            </div>
+            <HorizontalSectionResizer
+              ariaLabel="调整标签列表高度"
+              title="上下拖动调整“标签筛选”区域高度（双击还原默认）"
+              onDragStart={() => {
+                const measured = tagsListRef.current?.clientHeight ?? tagsHeight;
+                dragStartTagsH.current = Math.min(tagsHeight, Math.max(68, measured));
+              }}
+              onDragDelta={(dy) => {
+                setTagsHeight(clampPx(dragStartTagsH.current + dy, 68, 420));
+              }}
+              onReset={() => setTagsHeight(180)}
+            />
+          </>
         )}
       </div>
 
       {/* Cache Status Footer */}
       {cacheStats && (
-        <div className="mt-auto pt-3.5 border-t border-[var(--cds-alpha-2)] px-2 space-y-2">
+        <div
+          className={`mt-auto px-2 space-y-2 ${
+            allTags.length === 0
+              ? "pt-3.5 border-t border-[var(--cds-alpha-2)]"
+              : "pt-1"
+          }`}
+        >
           <div className="flex items-center justify-between text-[12.5px] text-[var(--cds-text-muted)]">
             <span className="flex items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5" />
@@ -1109,10 +1758,10 @@ export function Sidebar({
             <button
               type="button"
               onClick={onClearCache}
-              className="cds-press w-full h-8 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[12.5px] text-[var(--cds-text-secondary)] flex items-center justify-center gap-1.5 cursor-pointer"
+              className="cds-press w-full h-8 px-2.5 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[12.5px] text-[var(--cds-text-secondary)] flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              清理缓存 ({cacheStats.file_count} 项)
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">清理缓存 ({cacheStats.file_count} 项)</span>
             </button>
           )}
         </div>

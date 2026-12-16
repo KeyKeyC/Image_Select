@@ -36,17 +36,21 @@ export function SegmentedControl<T extends string>({
       data-pills={tabs.length}
       role="tablist"
       aria-label={ariaLabel}
-      className={`relative rounded-full flex items-stretch p-[1px] select-none bg-[var(--cds-alpha-1)] ${
-        size === "sm" ? "h-8 text-[12.5px]" : "h-9 text-[13.5px]"
+      style={{
+        gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))`,
+        boxShadow: "inset 0 0 0 var(--cds-ring-hairline) var(--cds-border)",
+      }}
+      className={`relative rounded-full grid items-stretch p-[2px] overflow-hidden select-none bg-[var(--cds-alpha-1)] ${
+        size === "sm" ? "h-8 text-[12.5px]" : "h-9 text-[13px]"
       } ${className}`}
     >
       <div
         aria-hidden="true"
         data-cds-part="thumb"
-        className="absolute top-[1px] bottom-[1px] rounded-full pointer-events-none bg-[var(--cds-surface-2)]"
+        className="absolute top-[2px] bottom-[2px] rounded-full pointer-events-none bg-[var(--cds-surface-2)]"
         style={{
-          left: `calc(1px + ${activeIndex} * (100% - 2px) / ${tabs.length})`,
-          width: `calc((100% - 2px) / ${tabs.length})`,
+          left: `calc(2px + ${activeIndex} * (100% - 4px) / ${tabs.length})`,
+          width: `calc((100% - 4px) / ${tabs.length})`,
           boxShadow:
             "inset 0 0 0 var(--cds-ring-hairline) var(--cds-border), 0 1px 2px rgba(0, 0, 0, 0.08)",
           transition:
@@ -63,7 +67,9 @@ export function SegmentedControl<T extends string>({
             role="tab"
             aria-selected={isActive}
             onClick={() => onChange(tab.id)}
-            className={`relative z-10 flex-1 h-full flex items-center justify-center gap-1.5 px-3 rounded-full whitespace-nowrap cursor-pointer transition-colors duration-150 ${
+            className={`relative z-10 min-w-0 h-full flex items-center justify-center gap-1.5 ${
+              size === "sm" ? "px-2" : "px-2.5"
+            } rounded-full overflow-hidden whitespace-nowrap cursor-pointer transition-colors duration-150 ${
               isActive
                 ? "text-[var(--cds-text-primary)] font-medium"
                 : "text-[var(--cds-text-muted)] hover:text-[var(--cds-text-secondary)] font-normal"

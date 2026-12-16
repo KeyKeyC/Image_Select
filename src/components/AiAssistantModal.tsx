@@ -351,7 +351,7 @@ export function AiAssistantModal({
           size="sm"
           value={tab}
           onChange={setTab}
-          className="w-[208px]"
+          className="w-[236px]"
           tabs={[
             { id: "review", label: "审片工作台" },
             { id: "config", label: "接口与视频配置" },

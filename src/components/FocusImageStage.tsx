@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Crosshair, Focus, Search, SunMedium, Zap } from "lucide-react";
 import type { ExposureBoost, FocusOverlayData, MediaDetails } from "../types";
 import { EXPOSURE_BOOST_FILTER } from "../utils/labels";
+import { buildCssTransform, normalizeRotation } from "../utils/transform";
 
 export type PeakingColor = "red" | "green" | "amber" | "cyan";
 export type PeakingSensitivity = "low" | "medium" | "high";
@@ -378,6 +379,9 @@ interface FocusImageStageProps {
   scale: number;
   pan: { x: number; y: number };
   dragging: boolean;
+  rotation?: number;
+  flipH?: boolean;
+  flipV?: boolean;
   showFocusPeaking: boolean;
   peakingColor: PeakingColor;
   peakingSensitivity: PeakingSensitivity;
@@ -402,6 +406,9 @@ export function FocusImageStage({
   scale,
   pan,
   dragging,
+  rotation = 0,
+  flipH = false,
+  flipV = false,
   showFocusPeaking,
   peakingColor,
   peakingSensitivity,
@@ -448,6 +455,10 @@ export function FocusImageStage({
     [imgRefExternal]
   );
 
+  const normRot = normalizeRotation(rotation);
+  const isSideways = normRot === 90 || normRot === 270;
+  const mediaTransform = buildCssTransform(normRot, flipH, flipV);
+
   const measureImageBox = useCallback(() => {
     const img = localImgRef.current;
     if (!img || !img.complete || img.naturalWidth === 0 || img.offsetWidth === 0) {
@@ -473,6 +484,11 @@ export function FocusImageStage({
     ro.observe(el);
     return () => ro.disconnect();
   }, [measureImageBox, src]);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => measureImageBox());
+    return () => window.cancelAnimationFrame(raf);
+  }, [normRot, flipH, flipV, src, measureImageBox]);
 
   // Fetch peaking energy map only when Focus Peaking is toggled ON
   useEffect(() => {
@@ -629,31 +645,44 @@ export function FocusImageStage({
   const exposureFilter = EXPOSURE_BOOST_FILTER[exposureBoost];
 
   const handleStageMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
-    if (!showLoupe || !stageRef.current || !overlayRect) {
+    if (!showLoupe || !stageRef.current || !localImgRef.current) {
       if (loupeState) setLoupeState(null);
       return;
     }
-    const rect = stageRef.current.getBoundingClientRect();
-    const imgLeft = rect.left + overlayRect.left * scale;
-    const imgTop = rect.top + overlayRect.top * scale;
-    const imgW = overlayRect.width * scale;
-    const imgH = overlayRect.height * scale;
+    const stageRect = stageRef.current.getBoundingClientRect();
+    const imgRect = localImgRef.current.getBoundingClientRect();
     if (
-      imgW <= 0 ||
-      imgH <= 0 ||
-      e.clientX < imgLeft ||
-      e.clientX > imgLeft + imgW ||
-      e.clientY < imgTop ||
-      e.clientY > imgTop + imgH
+      imgRect.width <= 0 ||
+      imgRect.height <= 0 ||
+      e.clientX < imgRect.left ||
+      e.clientX > imgRect.right ||
+      e.clientY < imgRect.top ||
+      e.clientY > imgRect.bottom
     ) {
       setLoupeState(null);
       return;
     }
+    const u = (e.clientX - imgRect.left) / imgRect.width - 0.5;
+    const v = (e.clientY - imgRect.top) / imgRect.height - 0.5;
+    let x1 = u;
+    let y1 = v;
+    if (normRot === 90) {
+      x1 = v;
+      y1 = -u;
+    } else if (normRot === 180) {
+      x1 = -u;
+      y1 = -v;
+    } else if (normRot === 270) {
+      x1 = -v;
+      y1 = u;
+    }
+    const fx = flipH ? -1 : 1;
+    const fy = flipV ? -1 : 1;
     setLoupeState({
-      viewX: e.clientX - rect.left,
-      viewY: e.clientY - rect.top,
-      normX: (e.clientX - imgLeft) / imgW,
-      normY: (e.clientY - imgTop) / imgH,
+      viewX: e.clientX - stageRect.left,
+      viewY: e.clientY - stageRect.top,
+      normX: Math.max(0, Math.min(1, x1 * fx + 0.5)),
+      normY: Math.max(0, Math.min(1, y1 * fy + 0.5)),
     });
   };
 
@@ -671,22 +700,114 @@ export function FocusImageStage({
       style={{
         transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
         transition: dragging ? "none" : "transform 160ms var(--cds-ease-swift)",
+        ...(isSideways ? { containerType: "size" } : undefined),
       }}
       className={wrapperClassName}
     >
-      <img
-        ref={setImgNode}
-        src={src}
-        alt={alt}
-        draggable={false}
-        style={exposureFilter ? { filter: exposureFilter } : undefined}
-        onLoad={() => {
-          measureImageBox();
-          onLoad?.();
-        }}
-        onError={onError}
-        className={imgClassName}
-      />
+      <div
+        className="relative w-full h-full flex items-center justify-center"
+        style={mediaTransform ? { transform: mediaTransform } : undefined}
+      >
+        <img
+          ref={setImgNode}
+          src={src}
+          alt={alt}
+          draggable={false}
+          style={{
+            ...(exposureFilter ? { filter: exposureFilter } : undefined),
+            ...(isSideways
+              ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
+              : undefined),
+          }}
+          onLoad={() => {
+            measureImageBox();
+            onLoad?.();
+          }}
+          onError={onError}
+          className={imgClassName}
+        />
+
+        {overlayRect && (showFocusPeaking || showAfBoxes || showExposureZebra) && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: `${overlayRect.left}px`,
+              top: `${overlayRect.top}px`,
+              width: `${overlayRect.width}px`,
+              height: `${overlayRect.height}px`,
+              pointerEvents: "none",
+            }}
+          >
+            {showExposureZebra && (
+              <canvas
+                ref={zebraCanvasRef}
+                className="absolute inset-0 w-full h-full block"
+              />
+            )}
+
+            {showFocusPeaking && (
+              <canvas
+                ref={canvasRef}
+                className="w-full h-full block"
+              />
+            )}
+
+            {showAfBoxes &&
+              activeFocusData &&
+              activeFocusData.boxes.length > 0 && (
+                <svg
+                  viewBox="0 0 1000 1000"
+                  preserveAspectRatio="none"
+                  className="absolute inset-0 w-full h-full overflow-visible"
+                >
+                  {activeFocusData.boxes.map((box, idx) => {
+                    const bx = box.x * 1000;
+                    const by = box.y * 1000;
+                    const bw = Math.max(12, box.w * 1000);
+                    const bh = Math.max(12, box.h * 1000);
+                    const isFace = box.kind === "face";
+                    const stroke = isFace
+                      ? "#f59e0b"
+                      : box.in_focus
+                      ? "#22c55e"
+                      : "rgba(255,255,255,0.65)";
+                    const fill = isFace
+                      ? "rgba(245,158,11,0.08)"
+                      : box.in_focus
+                      ? "rgba(34,197,94,0.10)"
+                      : "transparent";
+                    const tick = Math.min(bw, bh) * 0.28;
+                    return (
+                      <g key={idx}>
+                        <rect
+                          x={bx}
+                          y={by}
+                          width={bw}
+                          height={bh}
+                          fill={fill}
+                          stroke={stroke}
+                          strokeWidth={box.in_focus ? 2 : 1.25}
+                          strokeDasharray={box.in_focus ? undefined : "4 3"}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        {box.in_focus && (
+                          <path
+                            d={`M${bx},${by + tick} L${bx},${by} L${bx + tick},${by} M${bx + bw - tick},${by} L${bx + bw},${by} L${bx + bw},${by + tick} M${bx},${by + bh - tick} L${bx},${by + bh} L${bx + tick},${by + bh} M${bx + bw - tick},${by + bh} L${bx + bw},${by + bh} L${bx + bw},${by + bh - tick}`}
+                            fill="none"
+                            stroke={stroke}
+                            strokeWidth={3}
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        )}
+                      </g>
+                    );
+                  })}
+                </svg>
+              )}
+          </div>
+        )}
+      </div>
 
       {showLoupe && loupeState && scale <= 1.02 && (
         <div
@@ -698,103 +819,29 @@ export function FocusImageStage({
             width: `${loupeSize}px`,
             height: `${loupeSize}px`,
             pointerEvents: "none",
-            backgroundImage: `url("${src}")`,
-            backgroundRepeat: "no-repeat",
-            backgroundSize: `${zoomBaseW}px ${zoomBaseH}px`,
-            backgroundPosition: `${loupeSize / 2 - loupeState.normX * zoomBaseW}px ${
-              loupeSize / 2 - loupeState.normY * zoomBaseH
-            }px`,
-            filter: exposureFilter,
           }}
-          className="z-20 rounded-full border-2 border-white/85 shadow-2xl ring-2 ring-black/60"
+          className="z-20 rounded-full overflow-hidden border-2 border-white/85 shadow-2xl ring-2 ring-black/60"
         >
+          <div
+            style={{
+              width: "100%",
+              height: "100%",
+              backgroundImage: `url("${src}")`,
+              backgroundRepeat: "no-repeat",
+              backgroundSize: `${zoomBaseW}px ${zoomBaseH}px`,
+              backgroundPosition: `${loupeSize / 2 - loupeState.normX * zoomBaseW}px ${
+                loupeSize / 2 - loupeState.normY * zoomBaseH
+              }px`,
+              filter: exposureFilter,
+              transform: mediaTransform,
+            }}
+          />
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <div className="w-2.5 h-2.5 border border-emerald-400/80 rounded-full" />
           </div>
           <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded bg-black/75 text-[10.5px] text-white/90 font-mono">
             LOUPE
           </span>
-        </div>
-      )}
-
-      {overlayRect && (showFocusPeaking || showAfBoxes || showExposureZebra) && (
-        <div
-          aria-hidden="true"
-          style={{
-            position: "absolute",
-            left: `${overlayRect.left}px`,
-            top: `${overlayRect.top}px`,
-            width: `${overlayRect.width}px`,
-            height: `${overlayRect.height}px`,
-            pointerEvents: "none",
-          }}
-        >
-          {showExposureZebra && (
-            <canvas
-              ref={zebraCanvasRef}
-              className="absolute inset-0 w-full h-full block"
-            />
-          )}
-
-          {showFocusPeaking && (
-            <canvas
-              ref={canvasRef}
-              className="w-full h-full block"
-            />
-          )}
-
-          {showAfBoxes &&
-            activeFocusData &&
-            activeFocusData.boxes.length > 0 && (
-              <svg
-                viewBox="0 0 1000 1000"
-                preserveAspectRatio="none"
-                className="absolute inset-0 w-full h-full overflow-visible"
-              >
-                {activeFocusData.boxes.map((box, idx) => {
-                  const bx = box.x * 1000;
-                  const by = box.y * 1000;
-                  const bw = Math.max(12, box.w * 1000);
-                  const bh = Math.max(12, box.h * 1000);
-                  const isFace = box.kind === "face";
-                  const stroke = isFace
-                    ? "#f59e0b"
-                    : box.in_focus
-                    ? "#22c55e"
-                    : "rgba(255,255,255,0.65)";
-                  const fill = isFace
-                    ? "rgba(245,158,11,0.08)"
-                    : box.in_focus
-                    ? "rgba(34,197,94,0.10)"
-                    : "transparent";
-                  const tick = Math.min(bw, bh) * 0.28;
-                  return (
-                    <g key={idx}>
-                      <rect
-                        x={bx}
-                        y={by}
-                        width={bw}
-                        height={bh}
-                        fill={fill}
-                        stroke={stroke}
-                        strokeWidth={box.in_focus ? 2 : 1.25}
-                        strokeDasharray={box.in_focus ? undefined : "4 3"}
-                        vectorEffect="non-scaling-stroke"
-                      />
-                      {box.in_focus && (
-                        <path
-                          d={`M${bx},${by + tick} L${bx},${by} L${bx + tick},${by} M${bx + bw - tick},${by} L${bx + bw},${by} L${bx + bw},${by + tick} M${bx},${by + bh - tick} L${bx},${by + bh} L${bx + tick},${by + bh} M${bx + bw - tick},${by + bh} L${bx + bw},${by + bh} L${bx + bw},${by + bh - tick}`}
-                          fill="none"
-                          stroke={stroke}
-                          strokeWidth={3}
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      )}
-                    </g>
-                  );
-                })}
-              </svg>
-            )}
         </div>
       )}
     </div>

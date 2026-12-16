@@ -23,6 +23,7 @@ import type {
 import { getBestSharpnessIdInGroup } from "../utils/burst";
 import { getColorLabelMeta } from "../utils/labels";
 import { MOD_KEY } from "../utils/platform";
+import { buildCssTransform, normalizeRotation } from "../utils/transform";
 import {
   FocusImageStage,
   FocusToolbarControls,
@@ -53,6 +54,8 @@ interface CompareViewProps {
   onAiPickBurst?: (items: MediaItem[]) => void;
   onSetStatus: (id: string, status: MediaStatus) => void;
   onOpenSingle: (id: string) => void;
+  onCommitComparePick?: (keepId: string, rejectIds: string[]) => void;
+  hotkeysEnabled?: boolean;
 }
 
 export function CompareView({
@@ -78,6 +81,8 @@ export function CompareView({
   onAiPickBurst,
   onSetStatus,
   onOpenSingle,
+  onCommitComparePick,
+  hotkeysEnabled = true,
 }: CompareViewProps) {
   const [scale, setScale] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -87,7 +92,14 @@ export function CompareView({
   const [alignUnlock, setAlignUnlock] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
   const [videoErrorIds, setVideoErrorIds] = useState<Set<string>>(new Set());
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [gridHeight, setGridHeight] = useState<number>(640);
   const gridRef = useRef<HTMLDivElement>(null);
+  const clickCandidateRef = useRef<{
+    id: string;
+    startX: number;
+    startY: number;
+  } | null>(null);
   const viewRef = useRef<{ scale: number; pan: { x: number; y: number } }>({
     scale: 1,
     pan: { x: 0, y: 0 },
@@ -115,9 +127,15 @@ export function CompareView({
     panelH: 0,
   });
 
-  const shown = items.slice(0, 4);
+  const shown = items;
   const shownKey = shown.map((i) => i.id).join("|");
-  const gridCols = shown.length <= 2 ? "grid-cols-2" : "grid-cols-2 grid-rows-2";
+  const isScrollableMultiRow = shown.length > 4;
+  const gridCols = isScrollableMultiRow
+    ? "grid-cols-2"
+    : shown.length <= 2
+    ? "grid-cols-2"
+    : "grid-cols-2 grid-rows-2";
+  const multiRowHeight = Math.max(220, Math.floor((gridHeight - 20) / 2));
   const bestSharpId = getBestSharpnessIdInGroup(shown, sharpnessMap);
   const hasAnyOffset = Object.values(panelOffsets).some(
     (o) => Math.abs(o.x) > 0.5 || Math.abs(o.y) > 0.5
@@ -152,7 +170,52 @@ export function CompareView({
   useEffect(() => {
     resetView();
     setVideoErrorIds(new Set());
+    setPickedId((prev) =>
+      prev && shown.some((i) => i.id === prev) ? prev : null
+    );
   }, [shownKey, resetView]);
+
+  useEffect(() => {
+    const gridEl = gridRef.current;
+    if (!gridEl) return;
+    const measure = () => {
+      if (gridEl.clientHeight > 0) {
+        setGridHeight(gridEl.clientHeight);
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(gridEl);
+    return () => ro.disconnect();
+  }, [shown.length]);
+
+  useEffect(() => {
+    if (!hotkeysEnabled || !pickedId || shown.length < 2 || !onCommitComparePick) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== "Enter" ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.shiftKey
+      ) {
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return;
+      }
+      e.preventDefault();
+      const rejectIds = shown
+        .filter((i) => i.id !== pickedId)
+        .map((i) => i.id);
+      onCommitComparePick(pickedId, rejectIds);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [hotkeysEnabled, pickedId, shown, onCommitComparePick]);
 
   useEffect(() => {
     const gridEl = gridRef.current;
@@ -162,9 +225,13 @@ export function CompareView({
         "[data-compare-panel]"
       ) as HTMLElement | null;
       if (!panelEl) return;
+      const { scale: curScale, pan: curPan } = viewRef.current;
+      // When showing >4 burst frames at 1x, reserve plain wheel for scrolling down to see more frames
+      if (isScrollableMultiRow && curScale <= 1.02 && !e.ctrlKey && !e.metaKey) {
+        return;
+      }
       e.preventDefault();
 
-      const { scale: curScale, pan: curPan } = viewRef.current;
       const nextScale = Math.min(
         5,
         Math.max(1, curScale * Math.exp(-e.deltaY * 0.0025))
@@ -187,7 +254,7 @@ export function CompareView({
     };
     gridEl.addEventListener("wheel", handleWheel, { passive: false });
     return () => gridEl.removeEventListener("wheel", handleWheel);
-  }, [shown.length, clampPan, resetView]);
+  }, [shown.length, isScrollableMultiRow, clampPan, resetView]);
 
   if (shown.length < 2) {
     return (
@@ -204,9 +271,9 @@ export function CompareView({
     <div className="flex-1 relative flex flex-col bg-[var(--cds-surface-canvas)] overflow-hidden">
       {/* Top Sync Zoom & Focus Controls */}
       <div className="flex flex-wrap items-center justify-center gap-2 px-3 pt-2.5 pb-1 z-20 shrink-0">
-        <div className="liquid-glass-clear flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] shrink-0">
+        <div className="liquid-glass-clear flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] max-w-full overflow-x-auto whitespace-nowrap">
           <span className="text-[var(--cds-text-secondary)]">
-            同步对比 ({shown.length} 项)
+            同步对比 ({shown.length} 项{isScrollableMultiRow ? " · 下拉查看全部 · Ctrl+滚轮缩放" : ""})
           </span>
           <span className="font-mono text-[var(--cds-text-muted)] border-l border-[var(--cds-alpha-2)] pl-2 tabular-nums">
             {Math.round(scale * 100)}%
@@ -276,6 +343,22 @@ export function CompareView({
               )}
             </button>
           )}
+          {pickedId && onCommitComparePick && shown.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => {
+                const rejectIds = shown
+                  .filter((i) => i.id !== pickedId)
+                  .map((i) => i.id);
+                onCommitComparePick(pickedId, rejectIds);
+              }}
+              title="将当前选中照片设为保留，同组对比其余照片全部设为去除 (Enter)"
+              className="cds-btn-squish px-3 h-7 rounded-full text-[12.5px] font-semibold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 cursor-pointer ml-0.5 shadow-xs"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>保留所选，其余去除 (Enter)</span>
+            </button>
+          )}
         </div>
 
         <FocusToolbarControls
@@ -318,19 +401,29 @@ export function CompareView({
       {/* Synchronized Panels */}
       <div
         ref={gridRef}
-        className={`flex-1 grid ${gridCols} gap-2 px-3 pb-3 pt-1.5 min-h-0`}
+        className={`flex-1 grid ${gridCols} gap-2 px-3 pb-3 pt-1.5 min-h-0 ${
+          isScrollableMultiRow ? "overflow-y-auto cds-scroll-fade-y content-start" : ""
+        }`}
       >
         {shown.map((item) => {
           const src = resolvePreviewSrc(item);
           const itemOffset = panelOffsets[item.id] ?? { x: 0, y: 0 };
           const isBest = bestSharpId === item.id;
           const isAiWinner = aiBurstPick?.best_id === item.id;
+          const isPicked = pickedId === item.id;
           return (
             <div
               key={item.id}
               data-compare-panel
               onMouseDown={(e) => {
                 if ((e.target as HTMLElement).closest("video, button")) return;
+                if (e.button === 0) {
+                  clickCandidateRef.current = {
+                    id: item.id,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                  };
+                }
                 const isOffsetMode = alignUnlock || e.altKey;
                 if (!isOffsetMode && scale <= 1.02) return;
                 const rect = e.currentTarget.getBoundingClientRect();
@@ -371,13 +464,24 @@ export function CompareView({
                   );
                 }
               }}
-              onMouseUp={() => {
+              onMouseUp={(e) => {
                 dragRef.current.active = false;
                 setDragging(false);
+                const cand = clickCandidateRef.current;
+                clickCandidateRef.current = null;
+                if (
+                  cand &&
+                  cand.id === item.id &&
+                  e.button === 0 &&
+                  Math.hypot(e.clientX - cand.startX, e.clientY - cand.startY) < 5
+                ) {
+                  setPickedId(item.id);
+                }
               }}
               onMouseLeave={() => {
                 dragRef.current.active = false;
                 setDragging(false);
+                clickCandidateRef.current = null;
               }}
               onDoubleClick={(e) => {
                 if ((e.target as HTMLElement).closest("video, button")) return;
@@ -385,7 +489,10 @@ export function CompareView({
                 else setScale(2.4);
               }}
               style={{
-                boxShadow: isAiWinner
+                ...(isScrollableMultiRow ? { height: `${multiRowHeight}px` } : undefined),
+                boxShadow: isPicked
+                  ? "0 0 0 2.5px #10b981, 0 0 22px rgba(16, 185, 129, 0.28)"
+                  : isAiWinner
                   ? "0 0 0 2px var(--cds-clay), 0 8px 24px hsl(from var(--cds-clay) h s l / 22%)"
                   : isBest
                   ? "0 0 0 1.5px rgba(245, 158, 11, 0.78)"
@@ -400,7 +507,7 @@ export function CompareView({
                   ? dragging
                     ? "cursor-grabbing"
                     : "cursor-grab"
-                  : "cursor-zoom-in"
+                  : "cursor-pointer"
               }`}
             >
               {/* Top-left filename + rating + color + format */}
@@ -500,6 +607,9 @@ export function CompareView({
                         return next;
                       })
                     }
+                    style={{
+                      transform: buildCssTransform(item.rotation, item.flip_h, item.flip_v),
+                    }}
                     className="max-h-full max-w-full object-contain"
                   />
                 ) : (
@@ -533,6 +643,9 @@ export function CompareView({
                   scale={scale}
                   pan={{ x: pan.x + itemOffset.x, y: pan.y + itemOffset.y }}
                   dragging={dragging}
+                  rotation={normalizeRotation(item.rotation)}
+                  flipH={Boolean(item.flip_h)}
+                  flipV={Boolean(item.flip_v)}
                   showFocusPeaking={focusAssistOn && showFocusPeaking}
                   peakingColor={peakingColor}
                   peakingSensitivity={peakingSensitivity}
@@ -566,6 +679,13 @@ export function CompareView({
                   <RotateCcw className="w-3 h-3" />
                   已偏移 · 归零
                 </button>
+              )}
+
+              {isPicked && (
+                <span className="liquid-glass-clear absolute bottom-2.5 right-2.5 z-10 px-2.5 h-7 rounded-full text-[11.5px] font-semibold text-emerald-400 border border-emerald-500/40 flex items-center gap-1 shadow pointer-events-none">
+                  <Check className="w-3.5 h-3.5" />
+                  已选中 · 按 Enter 保留
+                </span>
               )}
             </div>
           );

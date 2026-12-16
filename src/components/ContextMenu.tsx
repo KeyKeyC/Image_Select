@@ -4,16 +4,21 @@ import {
   Check,
   Columns2,
   Copy,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderSearch,
   Link2,
   Maximize2,
+  RefreshCw,
   RotateCcw,
+  RotateCw,
   Star,
   Trash2,
   X,
 } from "lucide-react";
-import type { ColorLabel, MediaItem, MediaStatus } from "../types";
+import type { ColorLabel, MediaItem, MediaStatus, TransformAction } from "../types";
 import { COLOR_LABELS } from "../utils/labels";
+import { hasCustomTransform } from "../utils/transform";
 
 export interface ContextMenuState {
   x: number;
@@ -29,6 +34,7 @@ interface ContextMenuProps {
   onSetStatus: (ids: string[], status: MediaStatus) => void;
   onSetRating: (ids: string[], rating: number) => void;
   onSetColorLabel: (ids: string[], color: ColorLabel) => void;
+  onTransformItems?: (ids: string[], action: TransformAction) => void;
   onTrashItems: (items: MediaItem[]) => void;
   onOpenSingle: (id: string) => void;
   onCompare: () => void;
@@ -43,6 +49,7 @@ export function ContextMenu({
   onSetStatus,
   onSetRating,
   onSetColorLabel,
+  onTransformItems,
   onTrashItems,
   onOpenSingle,
   onCompare,
@@ -225,6 +232,85 @@ export function ContextMenu({
       </div>
 
       <div className="my-1 border-t border-[var(--cds-alpha-2)]" />
+
+      {onTransformItems && (
+        <>
+          <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-[12px] text-[var(--cds-text-muted)]">旋转/翻转</span>
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                title="逆时针旋转 90° (Shift+R)"
+                onClick={() => {
+                  onTransformItems(menu.targetIds, "ccw90");
+                  onClose();
+                }}
+                className="w-6.5 h-6.5 rounded flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="顺时针旋转 90° (R)"
+                onClick={() => {
+                  onTransformItems(menu.targetIds, "cw90");
+                  onClose();
+                }}
+                className="w-6.5 h-6.5 rounded flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="旋转 180°"
+                onClick={() => {
+                  onTransformItems(menu.targetIds, "rot180");
+                  onClose();
+                }}
+                className="h-6.5 px-1.5 rounded flex items-center justify-center text-[11px] font-mono text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                180°
+              </button>
+              <button
+                type="button"
+                title="水平左右翻转"
+                onClick={() => {
+                  onTransformItems(menu.targetIds, "flipH");
+                  onClose();
+                }}
+                className="w-6.5 h-6.5 rounded flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                <FlipHorizontal2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="垂直上下翻转"
+                onClick={() => {
+                  onTransformItems(menu.targetIds, "flipV");
+                  onClose();
+                }}
+                className="w-6.5 h-6.5 rounded flex items-center justify-center text-[var(--cds-text-secondary)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+              >
+                <FlipVertical2 className="w-3.5 h-3.5" />
+              </button>
+              {menu.targetItems.some((m) => hasCustomTransform(m)) && (
+                <button
+                  type="button"
+                  title="还原方向"
+                  onClick={() => {
+                    onTransformItems(menu.targetIds, "reset");
+                    onClose();
+                  }}
+                  className="w-6.5 h-6.5 rounded flex items-center justify-center text-[var(--cds-text-muted)] hover:bg-[var(--cds-alpha-2)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="my-1 border-t border-[var(--cds-alpha-2)]" />
+        </>
+      )}
 
       {!isBatch &&
         row(

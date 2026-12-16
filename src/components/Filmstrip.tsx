@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Check, X } from "lucide-react";
 import type { MediaItem } from "../types";
 import { getColorLabelMeta } from "../utils/labels";
@@ -31,32 +31,81 @@ export function Filmstrip({
   const [width, setWidth] = useState<number>(800);
   const [scrollLeft, setScrollLeft] = useState<number>(0);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const update = () => setWidth(el.clientWidth);
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Auto-center active item smoothly
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || activeIndex < 0) return;
-    const targetLeft =
-      PAD_X + activeIndex * STRIDE - el.clientWidth / 2 + ITEM_WIDTH / 2;
-    el.scrollTo({
-      left: Math.max(0, targetLeft),
-      behavior: "smooth",
-    });
-  }, [activeIndex, activeId]);
-
   const totalWidth = Math.max(
     width,
     PAD_X * 2 + Math.max(0, items.length * STRIDE - ITEM_GAP)
   );
+
+  const didMountAlignRef = useRef<boolean>(false);
+  const pendingInitialScrollLeftRef = useRef<number | null>(null);
+  const prevActiveIdRef = useRef<string | null>(activeId);
+  const prevActiveIndexRef = useRef<number>(activeIndex);
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const realW = el.clientWidth || 800;
+    setWidth(realW);
+
+    const totW = Math.max(
+      realW,
+      PAD_X * 2 + Math.max(0, items.length * STRIDE - ITEM_GAP)
+    );
+    let initialLeft = 0;
+    if (activeIndex >= 0) {
+      const rawLeft = PAD_X + activeIndex * STRIDE - realW / 2 + ITEM_WIDTH / 2;
+      initialLeft = Math.max(0, Math.min(Math.max(0, totW - realW), rawLeft));
+    }
+    pendingInitialScrollLeftRef.current = initialLeft;
+    el.scrollLeft = initialLeft;
+    setScrollLeft(initialLeft);
+    prevActiveIdRef.current = activeId;
+    prevActiveIndexRef.current = activeIndex;
+    didMountAlignRef.current = true;
+
+    const ro = new ResizeObserver(() => {
+      const nw = el.clientWidth;
+      if (nw > 0) setWidth((prev) => (prev === nw ? prev : nw));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (pendingInitialScrollLeftRef.current === null || !scrollRef.current) return;
+    const el = scrollRef.current;
+    const maxLeft = Math.max(0, totalWidth - width);
+    const clamped = Math.max(0, Math.min(maxLeft, pendingInitialScrollLeftRef.current));
+    el.scrollLeft = clamped;
+    setScrollLeft(clamped);
+    pendingInitialScrollLeftRef.current = null;
+  }, [width, totalWidth]);
+
+  // Snap active item to center when changing selection after mount
+  useLayoutEffect(() => {
+    if (!didMountAlignRef.current) return;
+    if (
+      activeId === prevActiveIdRef.current &&
+      activeIndex === prevActiveIndexRef.current
+    ) {
+      return;
+    }
+    prevActiveIdRef.current = activeId;
+    prevActiveIndexRef.current = activeIndex;
+
+    const el = scrollRef.current;
+    if (!el || activeIndex < 0) return;
+    const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+    const targetLeft = Math.max(
+      0,
+      Math.min(
+        maxLeft,
+        PAD_X + activeIndex * STRIDE - el.clientWidth / 2 + ITEM_WIDTH / 2
+      )
+    );
+    el.scrollLeft = targetLeft;
+    setScrollLeft(targetLeft);
+  }, [activeIndex, activeId]);
 
   const startIdx = Math.max(
     0,
