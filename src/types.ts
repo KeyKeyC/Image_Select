@@ -5,8 +5,16 @@ export type MediaTypeFilter = "all" | "image" | "video";
 export type StatusFilter = "all" | MediaStatus;
 export type ViewMode = "grid" | "single" | "compare";
 export type ThemeMode = "light" | "dark";
-export type SortKey = "name" | "modified" | "size" | "rating";
+export type SortKey = "time" | "name" | "modified" | "size" | "rating" | "ext" | "status";
 export type SortDir = "asc" | "desc";
+export type GroupByKey = "none" | "ext" | "date" | "type" | "status" | "rating" | "subdir";
+export type TransformAction = "cw90" | "ccw90" | "rot180" | "flipH" | "flipV" | "reset";
+
+export interface FolderViewPrefs {
+  sortKey: SortKey;
+  sortDir: SortDir;
+  groupBy: GroupByKey;
+}
 export type FolderLayout = "flat" | "by_type" | "by_tag" | "preserve_rel";
 
 export interface SharpnessScore {
@@ -47,6 +55,9 @@ export interface MediaItem {
   date_taken?: string | null;
   file_size: number;
   modified_ms: number;
+  rotation?: number;
+  flip_h?: boolean;
+  flip_v?: boolean;
 }
 
 export interface HistoryEntry {
@@ -56,6 +67,8 @@ export interface HistoryEntry {
   reviewed: number;
   kept: number;
   last_opened_ms: number;
+  last_item_id?: string | null;
+  last_item_name?: string | null;
 }
 
 export interface ProjectFolder {
@@ -69,6 +82,8 @@ export interface Project {
   note: string;
   folders: ProjectFolder[];
   created_ms: number;
+  last_item_id?: string | null;
+  last_item_name?: string | null;
 }
 
 export interface IngestPrefs {
@@ -168,6 +183,11 @@ export interface AiBurstPickResult {
   rankings: AiBurstRankItem[];
 }
 
+export interface VideoPreviewBatchPayload {
+  session_id: number;
+  entries: [string, string][];
+}
+
 export interface LibraryStore {
   history: HistoryEntry[];
   projects: Project[];
@@ -265,4 +285,78 @@ export interface ExtractResult {
   extracted_videos: number;
   cancelled: boolean;
   errors: string[];
+}
+
+export interface ScanProgress {
+  session_id: number;
+  scanned_files: number;
+  dir_name: string;
+}
+
+export interface PrewarmProgressPayload {
+  session_id: number;
+  loaded: number;
+  total: number;
+  done: boolean;
+  thumb_entries: [string, string][];
+}
+
+export interface ExifPatchPayload {
+  id: string;
+  camera: string | null;
+  lens: string | null;
+  focal_length: string | null;
+  date_taken: string | null;
+}
+
+export interface ExifBatchPayload {
+  session_id: number;
+  patches: ExifPatchPayload[];
+}
+
+export interface RelocateInspectResult {
+  exists: boolean;
+  has_db: boolean;
+  media_count: number;
+}
+
+export interface RelocateFolderResult {
+  old_path: string;
+  new_path: string;
+  migrated_db_rows: number;
+  updated_library: LibraryStore;
+}
+
+export interface RelocateRequest {
+  mode: "single" | "project";
+  missingPaths: string[];
+  validPaths: string[];
+  projectId: string | null;
+  projectName: string | null;
+  focusFile?: string | null;
+}
+
+export interface SubdirEntry {
+  path: string;
+  rel_path: string;
+  name: string;
+  depth: number;
+  direct_count: number;
+  total_count: number;
+}
+
+export interface SubdirFilter {
+  path: string;
+  exact?: boolean;
+}
+
+export interface ActiveSubdirNode {
+  path: string;
+  name: string;
+  rel_path: string;
+  depth: number;
+  total: number;
+  reviewed: number;
+  kept: number;
+  exact?: boolean;
 }

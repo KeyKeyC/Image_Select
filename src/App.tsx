@@ -10,13 +10,17 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  AlertTriangle,
   ArrowDownUp,
   BookOpen,
   Bot,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
+  FlipHorizontal2,
+  FlipVertical2,
   FolderKanban,
   FolderOpen,
   FolderOutput,
@@ -28,7 +32,9 @@ import {
   PanelRight,
   Presentation,
   Redo2,
+  RefreshCw,
   RotateCcw,
+  RotateCw,
   Search,
   Settings,
   Sparkles,
@@ -61,24 +67,45 @@ import { GridView } from "./components/GridView";
 import { IngestModal } from "./components/IngestModal";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { CdsButton } from "./components/CdsButton";
+import { VerticalPaneResizer } from "./components/ResizeHandle";
 import { SegmentedControl } from "./components/SegmentedControl";
 import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
 import { ToggleSwitch } from "./components/ToggleSwitch";
 import { TrashConfirmModal } from "./components/TrashConfirmModal";
+import { RelocateFolderModal } from "./components/RelocateFolderModal";
 import {
   TutorialOverlay,
   type TutorialLiveStatus,
 } from "./components/TutorialOverlay";
-import { clearThumbUrlCache } from "./components/MediaThumb";
+import {
+  clearThumbUrlCache,
+  seedHoverPreviewCache,
+  seedThumbUrlCache,
+} from "./components/MediaThumb";
 import {
   buildGridDisplayEntries,
   detectBurstGroups,
 } from "./utils/burst";
 import { EXPOSURE_BOOST_FILTER, getColorLabelMeta } from "./utils/labels";
 import { MOD_KEY } from "./utils/platform";
+import {
+  applyTransformAction,
+  buildCssTransform,
+  hasCustomTransform,
+  normalizeRotation,
+} from "./utils/transform";
+import {
+  DEFAULT_FOLDER_VIEW_PREFS,
+  SORT_KEY_LABELS,
+  buildViewScopeKey,
+  loadFolderViewPrefs,
+  saveFolderViewPrefs,
+  sortMediaItems,
+} from "./utils/viewPrefs";
 import type {
+  ActiveSubdirNode,
   AiApplyMode,
   AiBatchResult,
   AiBurstPickResult,
@@ -87,29 +114,50 @@ import type {
   AiReviewItemResult,
   CacheStats,
   ColorLabel,
+  ExifBatchPayload,
+  ExifPatchPayload,
   ExposureBoost,
   ExtractProgress,
   ExtractResult,
   FocusOverlayData,
   FolderLayout,
+  GroupByKey,
   HistoryEntry as FolderHistoryEntry,
   IngestPrefs,
   LibraryStore,
   MediaItem,
   MediaStatus,
   MediaTypeFilter,
+  PrewarmProgressPayload,
   Project,
+  RelocateFolderResult,
+  RelocateRequest,
+  ScanProgress,
   SharpnessScore,
   SortDir,
   SortKey,
   StatusFilter,
+  SubdirEntry,
+  SubdirFilter,
   ThemeMode,
+  TransformAction,
   TrashResult,
+  VideoPreviewBatchPayload,
   ViewMode,
 } from "./types";
 
 const RECENT_DIRS_KEY = "image_select_recent_dirs";
 const TUTORIAL_DONE_KEY = "image_select_tutorial_done";
+const RECURSIVE_KEY = "image_select_recursive";
+const SIDEBAR_WIDTH_KEY = "image_select_sidebar_width";
+const INSPECTOR_WIDTH_KEY = "image_select_inspector_width";
+const DEFAULT_SIDEBAR_W = 296;
+const MIN_SIDEBAR_W = 236;
+const MAX_SIDEBAR_W = 520;
+const DEFAULT_INSPECTOR_W = 324;
+const MIN_INSPECTOR_W = 268;
+const MAX_INSPECTOR_W = 520;
+const MIN_CENTER_W = 360;
 const DEFAULT_INGEST_PREFS: IngestPrefs = {
   target_dir: "",
   backup_dir: "",
@@ -154,11 +202,33 @@ function buildChangePayloads(
       focal_length: i.focal_length ?? null,
       date_taken: i.date_taken ?? null,
       modified_ms: i.modified_ms,
+      rotation: normalizeRotation(i.rotation),
+      flip_h: Boolean(i.flip_h),
+      flip_v: Boolean(i.flip_v),
     }));
 }
 
 function normPath(p: string): string {
-  return p.replace(/[\\/]+$/, "").toLowerCase();
+  return p.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function matchesSubdirFilter(itemDirPath: string, filter: SubdirFilter): boolean {
+  const d = normPath(itemDirPath);
+  const f = normPath(filter.path);
+  if (!f) return true;
+  if (filter.exact) return d === f;
+  return d === f || d.startsWith(`${f}/`);
+}
+
+function compareRelPathsNatural(a: string, b: string): number {
+  const ap = a.split("/");
+  const bp = b.split("/");
+  const len = Math.min(ap.length, bp.length);
+  for (let i = 0; i < len; i++) {
+    const cmp = NAME_COLLATOR.compare(ap[i], bp[i]);
+    if (cmp !== 0) return cmp;
+  }
+  return ap.length - bp.length;
 }
 
 function folderBaseName(p: string): string {
@@ -179,6 +249,12 @@ interface HistoryEntry {
   nextColor?: ColorLabel;
   prevDescription?: string;
   nextDescription?: string;
+  prevRotation?: number;
+  nextRotation?: number;
+  prevFlipH?: boolean;
+  nextFlipH?: boolean;
+  prevFlipV?: boolean;
+  nextFlipV?: boolean;
 }
 
 const DRAG_DEADZONE = 4;
@@ -214,16 +290,74 @@ export default function App() {
   });
   const [showSidebar, setShowSidebar] = useState<boolean>(true);
   const [showInspector, setShowInspector] = useState<boolean>(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_SIDEBAR_W && saved <= MAX_SIDEBAR_W) {
+        return saved;
+      }
+    } catch {}
+    return DEFAULT_SIDEBAR_W;
+  });
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(INSPECTOR_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_INSPECTOR_W && saved <= MAX_INSPECTOR_W) {
+        return saved;
+      }
+    } catch {}
+    return DEFAULT_INSPECTOR_W;
+  });
+  const [windowWidth, setWindowWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440
+  );
+  const dragStartSidebarWRef = useRef<number>(sidebarWidth);
+  const dragStartInspectorWRef = useRef<number>(inspectorWidth);
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
+  const prevNonSingleViewRef = useRef<"grid" | "compare">("grid");
+  useEffect(() => {
+    if (viewMode === "grid" || viewMode === "compare") {
+      prevNonSingleViewRef.current = viewMode;
+    }
+  }, [viewMode]);
 
   const [activePaths, setActivePaths] = useState<string[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const rootDir = activePaths[0] ?? "";
-  const [recursive, setRecursive] = useState<boolean>(false);
+  const [recursive, setRecursive] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(RECURSIVE_KEY);
+      if (saved === "false") return false;
+    } catch {}
+    return true;
+  });
+  const [subdirFilter, setSubdirFilter] = useState<SubdirFilter | null>(null);
+  const subdirFilterRef = useRef<SubdirFilter | null>(subdirFilter);
+  subdirFilterRef.current = subdirFilter;
+  const [projectSubdirsMap, setProjectSubdirsMap] = useState<
+    Record<string, SubdirEntry[]>
+  >({});
+  const checkedSubdirsSigRef = useRef<string>("");
   const [items, setItems] = useState<MediaItem[]>([]);
   const itemsRef = useRef<MediaItem[]>(items);
   itemsRef.current = items;
   const [loading, setLoading] = useState<boolean>(false);
+  const [scanProgress, setScanProgress] = useState<{
+    scanned: number;
+    dirName: string;
+  } | null>(null);
+  const [prewarmProgress, setPrewarmProgress] = useState<{
+    loaded: number;
+    total: number;
+    done: boolean;
+  } | null>(null);
+  const loadSessionRef = useRef<number>(0);
+  const prewarmHideTimerRef = useRef<number | null>(null);
+  const checkedPathsSigRef = useRef<string>("");
+  const [missingPaths, setMissingPaths] = useState<Set<string>>(() => new Set());
+  const [relocateRequest, setRelocateRequest] = useState<RelocateRequest | null>(
+    null
+  );
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
@@ -238,11 +372,84 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [ftsIds, setFtsIds] = useState<Set<string> | null>(null);
 
-  const [sortKey, setSortKey] = useState<SortKey>("name");
-  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [sortKey, setSortKey] = useState<SortKey>(DEFAULT_FOLDER_VIEW_PREFS.sortKey);
+  const [sortDir, setSortDir] = useState<SortDir>(DEFAULT_FOLDER_VIEW_PREFS.sortDir);
+  const [groupBy, setGroupBy] = useState<GroupByKey>(DEFAULT_FOLDER_VIEW_PREFS.groupBy);
+  const sortKeyRef = useRef<SortKey>(sortKey);
+  sortKeyRef.current = sortKey;
+  const sortDirRef = useRef<SortDir>(sortDir);
+  sortDirRef.current = sortDir;
+  const groupByRef = useRef<GroupByKey>(groupBy);
+  groupByRef.current = groupBy;
+
+  const viewScopeKey = useMemo(
+    () => buildViewScopeKey(activeProjectId, activePaths, subdirFilter),
+    [activeProjectId, activePaths, subdirFilter],
+  );
+  const viewScopeKeyRef = useRef<string>(viewScopeKey);
+  viewScopeKeyRef.current = viewScopeKey;
+
+  useEffect(() => {
+    const saved = loadFolderViewPrefs(viewScopeKey);
+    setSortKey(saved.sortKey);
+    setSortDir(saved.sortDir);
+    setGroupBy(saved.groupBy);
+    sortKeyRef.current = saved.sortKey;
+    sortDirRef.current = saved.sortDir;
+    groupByRef.current = saved.groupBy;
+  }, [viewScopeKey]);
+
+  const handleChangeSortKey = useCallback((nextSortKey: SortKey) => {
+    setSortKey(nextSortKey);
+    sortKeyRef.current = nextSortKey;
+    saveFolderViewPrefs(viewScopeKeyRef.current, {
+      sortKey: nextSortKey,
+      sortDir: sortDirRef.current,
+      groupBy: groupByRef.current,
+    });
+  }, []);
+
+  const handleToggleSortDir = useCallback(() => {
+    const nextDir: SortDir = sortDirRef.current === "asc" ? "desc" : "asc";
+    setSortDir(nextDir);
+    sortDirRef.current = nextDir;
+    saveFolderViewPrefs(viewScopeKeyRef.current, {
+      sortKey: sortKeyRef.current,
+      sortDir: nextDir,
+      groupBy: groupByRef.current,
+    });
+  }, []);
+
+  const handleChangeGroupBy = useCallback((nextGroupBy: GroupByKey) => {
+    setGroupBy(nextGroupBy);
+    groupByRef.current = nextGroupBy;
+    saveFolderViewPrefs(viewScopeKeyRef.current, {
+      sortKey: sortKeyRef.current,
+      sortDir: sortDirRef.current,
+      groupBy: nextGroupBy,
+    });
+  }, []);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const activePathsRef = useRef<string[]>(activePaths);
+  activePathsRef.current = activePaths;
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+
+  const [gridScrollResetKey, setGridScrollResetKey] = useState<number>(0);
+  const [gridJumpTrigger, setGridJumpTrigger] = useState<number>(0);
+  const [resumePrompt, setResumePrompt] = useState<{
+    itemId: string;
+    itemName: string;
+    index: number;
+    total: number;
+  } | null>(null);
+  const suppressLastPosRef = useRef<boolean>(false);
+  const initialAutoIdRef = useRef<string | null>(null);
+  const lastPosTimerRef = useRef<number | null>(null);
   const [xmpSyncEnabled, setXmpSyncEnabled] = useState<boolean>(true);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(true);
@@ -258,6 +465,7 @@ export default function App() {
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const justResetZoomAtRef = useRef<number>(0);
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -300,6 +508,7 @@ export default function App() {
   );
   const [trashing, setTrashing] = useState<boolean>(false);
   const [burstStackingOn, setBurstStackingOn] = useState<boolean>(false);
+  const [onlyShowBursts, setOnlyShowBursts] = useState<boolean>(false);
   const [expandedBursts, setExpandedBursts] = useState<Record<string, boolean>>(
     {}
   );
@@ -521,6 +730,10 @@ export default function App() {
         const prevNote = existingIdx >= 0 ? nextHistory[existingIdx].note : "";
         const prevTs =
           existingIdx >= 0 ? nextHistory[existingIdx].last_opened_ms : now;
+        const prevLastId =
+          existingIdx >= 0 ? (nextHistory[existingIdx].last_item_id ?? null) : null;
+        const prevLastName =
+          existingIdx >= 0 ? (nextHistory[existingIdx].last_item_name ?? null) : null;
         const updatedEntry: FolderHistoryEntry = {
           path: existingIdx >= 0 ? nextHistory[existingIdx].path : folderPath,
           note: prevNote,
@@ -528,6 +741,8 @@ export default function App() {
           reviewed,
           kept,
           last_opened_ms: updateTimestamp ? now : prevTs,
+          last_item_id: prevLastId,
+          last_item_name: prevLastName,
         };
         if (existingIdx >= 0) {
           nextHistory[existingIdx] = updatedEntry;
@@ -541,6 +756,325 @@ export default function App() {
     },
     [persistLibrary]
   );
+
+  const refreshMissingPaths = useCallback((store: LibraryStore, force = false) => {
+    const unique = Array.from(
+      new Set(
+        [
+          ...store.history.map((h) => h.path),
+          ...store.projects.flatMap((p) => p.folders.map((f) => f.path)),
+        ]
+          .map((p) => p.trim())
+          .filter(Boolean)
+      )
+    );
+    const sig = unique.map(normPath).sort().join("|");
+    if (!force && sig === checkedPathsSigRef.current) return;
+    checkedPathsSigRef.current = sig;
+
+    if (unique.length === 0) {
+      setMissingPaths(new Set());
+      return;
+    }
+    invoke<Record<string, boolean>>("check_paths_exist", { paths: unique })
+      .then((res) => {
+        const nextMissing = new Set<string>();
+        for (const [p, exists] of Object.entries(res)) {
+          if (!exists) nextMissing.add(normPath(p));
+        }
+        setMissingPaths(nextMissing);
+      })
+      .catch(() => {});
+  }, []);
+
+  const refreshProjectSubdirs = useCallback(
+    (store: LibraryStore, force = false) => {
+      const unique = Array.from(
+        new Set(
+          store.projects
+            .flatMap((p) => p.folders.map((f) => f.path))
+            .map((p) => p.trim())
+            .filter(Boolean)
+        )
+      );
+      const sig = unique.map(normPath).sort().join("|");
+      if (!force && sig === checkedSubdirsSigRef.current) return;
+      checkedSubdirsSigRef.current = sig;
+
+      if (unique.length === 0) {
+        setProjectSubdirsMap({});
+        return;
+      }
+      invoke<Record<string, SubdirEntry[]>>("list_subdirectories_batch", {
+        paths: unique,
+      })
+        .then((res) => {
+          const nextMap: Record<string, SubdirEntry[]> = {};
+          for (const [rawPath, entries] of Object.entries(res)) {
+            nextMap[normPath(rawPath)] = entries;
+          }
+          setProjectSubdirsMap(nextMap);
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
+  useEffect(() => {
+    refreshMissingPaths(library, false);
+    refreshProjectSubdirs(library, false);
+  }, [library.history, library.projects, refreshMissingPaths, refreshProjectSubdirs]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      refreshMissingPaths(libraryRef.current, true);
+      refreshProjectSubdirs(libraryRef.current, true);
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshMissingPaths, refreshProjectSubdirs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECURSIVE_KEY, String(recursive));
+    } catch {}
+  }, [recursive]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    } catch {}
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(INSPECTOR_WIDTH_KEY, String(inspectorWidth));
+    } catch {}
+  }, [inspectorWidth]);
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const { effectiveSidebarWidth, effectiveInspectorWidth } = useMemo(() => {
+    const available = Math.max(0, windowWidth - MIN_CENTER_W);
+    const wantedLeft = showSidebar ? sidebarWidth : 0;
+    const wantedRight = showInspector ? inspectorWidth : 0;
+    if (wantedLeft + wantedRight <= available || wantedLeft + wantedRight === 0) {
+      return {
+        effectiveSidebarWidth: wantedLeft,
+        effectiveInspectorWidth: wantedRight,
+      };
+    }
+    if (showSidebar && showInspector) {
+      const ratio = available / (wantedLeft + wantedRight);
+      const clampedLeft = Math.max(180, Math.floor(wantedLeft * ratio));
+      const clampedRight = Math.max(180, available - clampedLeft);
+      return {
+        effectiveSidebarWidth: clampedLeft,
+        effectiveInspectorWidth: clampedRight,
+      };
+    }
+    if (showSidebar) {
+      return {
+        effectiveSidebarWidth: Math.max(180, available),
+        effectiveInspectorWidth: 0,
+      };
+    }
+    return {
+      effectiveSidebarWidth: 0,
+      effectiveInspectorWidth: Math.max(180, available),
+    };
+  }, [windowWidth, showSidebar, showInspector, sidebarWidth, inspectorWidth]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const setup = async () => {
+      const u1 = await listen<ScanProgress>("scan-progress", (event) => {
+        if (disposed || event.payload.session_id !== loadSessionRef.current) return;
+        setScanProgress({
+          scanned: event.payload.scanned_files,
+          dirName: event.payload.dir_name,
+        });
+      });
+      if (disposed) {
+        u1();
+        return;
+      }
+      unlisteners.push(u1);
+
+      const u2 = await listen<PrewarmProgressPayload>(
+        "prewarm-progress",
+        (event) => {
+          if (disposed || event.payload.session_id !== loadSessionRef.current) {
+            return;
+          }
+          if (event.payload.thumb_entries.length > 0) {
+            seedThumbUrlCache(event.payload.thumb_entries);
+          }
+          if (prewarmHideTimerRef.current) {
+            window.clearTimeout(prewarmHideTimerRef.current);
+            prewarmHideTimerRef.current = null;
+          }
+          if (event.payload.total <= 0) {
+            setPrewarmProgress(null);
+            return;
+          }
+          setPrewarmProgress({
+            loaded: event.payload.loaded,
+            total: event.payload.total,
+            done: event.payload.done,
+          });
+          if (event.payload.done) {
+            prewarmHideTimerRef.current = window.setTimeout(() => {
+              setPrewarmProgress(null);
+              prewarmHideTimerRef.current = null;
+            }, 1600);
+          }
+        }
+      );
+      if (disposed) {
+        u2();
+        return;
+      }
+      unlisteners.push(u2);
+
+      const u3 = await listen<ExifBatchPayload>("exif-batch-ready", (event) => {
+        if (disposed || event.payload.session_id !== loadSessionRef.current) return;
+        const patchMap = new Map<string, ExifPatchPayload>();
+        for (const p of event.payload.patches) {
+          patchMap.set(p.id, p);
+        }
+        if (patchMap.size === 0) return;
+        setItems((prev) =>
+          prev.map((item) => {
+            const patch = patchMap.get(item.id);
+            if (!patch) return item;
+            return {
+              ...item,
+              camera: patch.camera ?? item.camera ?? null,
+              lens: patch.lens ?? item.lens ?? null,
+              focal_length: patch.focal_length ?? item.focal_length ?? null,
+              date_taken: patch.date_taken ?? item.date_taken ?? null,
+            };
+          })
+        );
+      });
+      if (disposed) {
+        u3();
+        return;
+      }
+      unlisteners.push(u3);
+
+      const u4 = await listen<VideoPreviewBatchPayload>(
+        "video-preview-ready",
+        (event) => {
+          if (disposed || event.payload.session_id !== loadSessionRef.current) {
+            return;
+          }
+          if (event.payload.entries.length > 0) {
+            seedHoverPreviewCache(event.payload.entries);
+          }
+        }
+      );
+      if (disposed) {
+        u4();
+        return;
+      }
+      unlisteners.push(u4);
+    };
+
+    setup();
+      return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+      if (prewarmHideTimerRef.current) {
+        window.clearTimeout(prewarmHideTimerRef.current);
+        prewarmHideTimerRef.current = null;
+      }
+      if (lastPosTimerRef.current) {
+        window.clearTimeout(lastPosTimerRef.current);
+        lastPosTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const commitLastPosition = useCallback(
+    (
+      itemId: string,
+      itemName: string,
+      paths: string[],
+      projId: string | null,
+      immediate: boolean
+    ) => {
+      if (!itemId || paths.length === 0) return;
+      const cur = libraryRef.current;
+      if (projId) {
+        const idx = cur.projects.findIndex((p) => p.id === projId);
+        if (idx < 0) return;
+        const existing = cur.projects[idx];
+        if (
+          existing.last_item_id === itemId &&
+          existing.last_item_name === itemName
+        ) {
+          return;
+        }
+        const nextProjects = cur.projects.map((p) =>
+          p.id === projId
+            ? { ...p, last_item_id: itemId, last_item_name: itemName }
+            : p
+        );
+        persistLibrary({ ...cur, projects: nextProjects }, immediate);
+      } else if (paths.length === 1) {
+        const targetNorm = normPath(paths[0]);
+        const idx = cur.history.findIndex((h) => normPath(h.path) === targetNorm);
+        if (idx < 0) return;
+        const existing = cur.history[idx];
+        if (
+          existing.last_item_id === itemId &&
+          existing.last_item_name === itemName
+        ) {
+          return;
+        }
+        const nextHistory = cur.history.map((h) =>
+          normPath(h.path) === targetNorm
+            ? { ...h, last_item_id: itemId, last_item_name: itemName }
+            : h
+        );
+        persistLibrary({ ...cur, history: nextHistory }, immediate);
+      }
+    },
+    [persistLibrary]
+  );
+
+  useEffect(() => {
+    if (!selectedId || activePaths.length === 0) return;
+    if (suppressLastPosRef.current) {
+      if (selectedId === initialAutoIdRef.current) {
+        return;
+      }
+      suppressLastPosRef.current = false;
+      setResumePrompt(null);
+    }
+    const targetItem = itemsRef.current.find((i) => i.id === selectedId);
+    if (!targetItem) return;
+
+    if (lastPosTimerRef.current) {
+      window.clearTimeout(lastPosTimerRef.current);
+      lastPosTimerRef.current = null;
+    }
+    const snapPaths = [...activePaths];
+    const snapProjId = activeProjectId;
+    const snapName = targetItem.base_name;
+    lastPosTimerRef.current = window.setTimeout(() => {
+      lastPosTimerRef.current = null;
+      commitLastPosition(selectedId, snapName, snapPaths, snapProjId, false);
+    }, 350);
+  }, [selectedId, activePaths, activeProjectId, commitLastPosition]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -611,35 +1145,164 @@ export default function App() {
     };
   }, []);
 
+  const scopedItems = useMemo(() => {
+    if (!subdirFilter) return items;
+    return items.filter((i) => matchesSubdirFilter(i.dir_path, subdirFilter));
+  }, [items, subdirFilter]);
+
+  const { liveSubdirStatsMap, activeSubdirs } = useMemo(() => {
+    const statsMap: Record<
+      string,
+      { total: number; reviewed: number; kept: number; direct: number; samplePath: string }
+    > = {};
+
+    const bump = (key: string, samplePath: string, item: MediaItem, isDirect: boolean) => {
+      let entry = statsMap[key];
+      if (!entry) {
+        entry = { total: 0, reviewed: 0, kept: 0, direct: 0, samplePath };
+        statsMap[key] = entry;
+      }
+      entry.total += 1;
+      if (item.status !== "pending") entry.reviewed += 1;
+      if (item.status === "keep") entry.kept += 1;
+      if (isDirect) entry.direct += 1;
+    };
+
+    for (const item of items) {
+      const rootRaw = (item.root_dir || activePaths[0] || "").replace(/[\\/]+$/, "");
+      const rootN = normPath(rootRaw);
+      const dirClean = item.dir_path.replace(/[\\/]+$/, "");
+      const dirN = normPath(dirClean);
+      bump(dirN, dirClean, item, true);
+
+      if (rootN && dirN !== rootN && dirN.startsWith(`${rootN}/`)) {
+        let cur = dirClean;
+        while (cur) {
+          const sepIdx = Math.max(cur.lastIndexOf("\\"), cur.lastIndexOf("/"));
+          if (sepIdx <= 0) break;
+          const parent = cur.slice(0, sepIdx);
+          const pNorm = normPath(parent);
+          if (pNorm !== rootN && !pNorm.startsWith(`${rootN}/`)) break;
+          bump(pNorm, parent, item, false);
+          if (pNorm === rootN) break;
+          cur = parent;
+        }
+      }
+    }
+
+    const nodes: ActiveSubdirNode[] = [];
+    const multiRoot = activePaths.length > 1;
+
+    for (const rawRoot of activePaths) {
+      const rootClean = rawRoot.replace(/[\\/]+$/, "");
+      const rootN = normPath(rootClean);
+      const rootStat = statsMap[rootN] ?? {
+        total: 0,
+        reviewed: 0,
+        kept: 0,
+        direct: 0,
+        samplePath: rootClean,
+      };
+
+      const children: ActiveSubdirNode[] = [];
+      for (const [k, st] of Object.entries(statsMap)) {
+        if (!k.startsWith(`${rootN}/`)) continue;
+        const origClean = st.samplePath.replace(/[\\/]+$/, "");
+        const rel = origClean
+          .slice(rootClean.length)
+          .replace(/^[\\/]+/, "")
+          .replace(/\\/g, "/");
+        if (!rel) continue;
+        const parts = rel.split("/").filter(Boolean);
+        children.push({
+          path: st.samplePath,
+          name: parts[parts.length - 1] || rel,
+          rel_path: rel,
+          depth: multiRoot ? parts.length + 1 : parts.length,
+          total: st.total,
+          reviewed: st.reviewed,
+          kept: st.kept,
+        });
+      }
+      children.sort((a, b) => compareRelPathsNatural(a.rel_path, b.rel_path));
+
+      if (multiRoot) {
+        if (rootStat.total > 0 || children.length > 0) {
+          nodes.push({
+            path: rootClean,
+            name: folderBaseName(rootClean),
+            rel_path: ".",
+            depth: 1,
+            total: rootStat.total,
+            reviewed: rootStat.reviewed,
+            kept: rootStat.kept,
+          });
+          nodes.push(...children);
+        }
+      } else if (children.length > 0) {
+        if (rootStat.direct > 0) {
+          const directItems = items.filter((i) => normPath(i.dir_path) === rootN);
+          nodes.push({
+            path: rootClean,
+            name: "根目录（直属文件）",
+            rel_path: ".",
+            depth: 1,
+            total: directItems.length,
+            reviewed: directItems.filter((i) => i.status !== "pending").length,
+            kept: directItems.filter((i) => i.status === "keep").length,
+            exact: true,
+          });
+        }
+        nodes.push(...children);
+      }
+    }
+
+    const plainStatsMap: Record<
+      string,
+      { total: number; reviewed: number; kept: number; direct: number }
+    > = {};
+    for (const [k, v] of Object.entries(statsMap)) {
+      plainStatsMap[k] = {
+        total: v.total,
+        reviewed: v.reviewed,
+        kept: v.kept,
+        direct: v.direct,
+      };
+    }
+
+    return { liveSubdirStatsMap: plainStatsMap, activeSubdirs: nodes };
+  }, [items, activePaths]);
+
   const cameraOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const item of items) {
+    for (const item of scopedItems) {
       if (item.camera?.trim()) set.add(item.camera.trim());
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [items]);
+  }, [scopedItems]);
 
   const lensOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const item of items) {
+    for (const item of scopedItems) {
       const label = item.lens?.trim() || item.focal_length?.trim();
       if (label) set.add(label);
     }
     return Array.from(set).sort((a, b) => NAME_COLLATOR.compare(a, b));
-  }, [items]);
+  }, [scopedItems]);
 
   const dateOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const item of items) {
+    for (const item of scopedItems) {
       const raw = item.date_taken?.trim();
       if (raw && raw.length >= 10) {
         set.add(raw.slice(0, 10).replace(/:/g, "-"));
       }
     }
     return Array.from(set).sort((a, b) => b.localeCompare(a));
-  }, [items]);
+  }, [scopedItems]);
 
   const resetAllFilters = useCallback(() => {
+    setSubdirFilter(null);
     setTypeFilter("all");
     setStatusFilter("all");
     setTagFilter(null);
@@ -651,9 +1314,28 @@ export default function App() {
     setSearchQuery("");
   }, []);
 
+  const handleSelectSubdirFilter = useCallback(
+    (next: SubdirFilter | null) => {
+      setSubdirFilter(next);
+      const curList = itemsRef.current;
+      const subset = sortMediaItems(
+        next ? curList.filter((i) => matchesSubdirFilter(i.dir_path, next)) : curList,
+        sortKeyRef.current,
+        sortDirRef.current
+      );
+      if (subset.length > 0 && (!selectedIdRef.current || !subset.some((i) => i.id === selectedIdRef.current))) {
+        setSelectedId(subset[0].id);
+        setSelectedIds([subset[0].id]);
+        resetZoom();
+      }
+      setGridScrollResetKey((k) => k + 1);
+    },
+    [resetZoom]
+  );
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = items.filter((item) => {
+    const list = scopedItems.filter((item) => {
       if (typeFilter !== "all" && item.media_type !== typeFilter) return false;
       if (statusFilter !== "all" && item.status !== statusFilter) return false;
       if (tagFilter && !item.tags.includes(tagFilter)) return false;
@@ -683,25 +1365,9 @@ export default function App() {
       return true;
     });
 
-    const dirMul = sortDir === "asc" ? 1 : -1;
-    return [...list].sort((a, b) => {
-      let cmp = 0;
-      if (sortKey === "name") {
-        cmp = NAME_COLLATOR.compare(a.base_name, b.base_name);
-      } else if (sortKey === "modified") {
-        cmp = a.modified_ms - b.modified_ms;
-      } else if (sortKey === "rating") {
-        cmp = (a.rating ?? 0) - (b.rating ?? 0);
-      } else {
-        cmp = a.file_size - b.file_size;
-      }
-      if (cmp === 0) {
-        cmp = NAME_COLLATOR.compare(a.base_name, b.base_name);
-      }
-      return cmp * dirMul;
-    });
+    return sortMediaItems(list, sortKey, sortDir);
   }, [
-    items,
+    scopedItems,
     typeFilter,
     statusFilter,
     tagFilter,
@@ -725,9 +1391,10 @@ export default function App() {
         burstStackingOn,
         expandedBursts,
         burstInfo.byItemId,
-        sharpnessMap
+        sharpnessMap,
+        onlyShowBursts,
       ),
-    [filteredItems, burstStackingOn, expandedBursts, burstInfo.byItemId, sharpnessMap]
+    [filteredItems, burstStackingOn, expandedBursts, burstInfo.byItemId, sharpnessMap, onlyShowBursts]
   );
 
   const visibleBurstGroupCount = useMemo(() => {
@@ -754,7 +1421,7 @@ export default function App() {
 
   const compareItems = useMemo(() => {
     if (selectedIds.length >= 2) {
-      return filteredItems.filter((i) => selectedIdSet.has(i.id)).slice(0, 4);
+      return filteredItems.filter((i) => selectedIdSet.has(i.id));
     }
     if (activeIndex >= 0 && activeIndex + 1 < filteredItems.length) {
       return [filteredItems[activeIndex], filteredItems[activeIndex + 1]];
@@ -768,19 +1435,24 @@ export default function App() {
     let keep = 0;
     let reject = 0;
     let pending = 0;
-    for (const item of items) {
+    for (const item of scopedItems) {
       if (item.media_type === "image") images++;
       else videos++;
       if (item.status === "keep") keep++;
       else if (item.status === "reject") reject++;
       else pending++;
     }
-    return { total: items.length, images, videos, keep, reject, pending };
-  }, [items]);
+    return { total: scopedItems.length, images, videos, keep, reject, pending };
+  }, [scopedItems]);
+
+  const allKeepCount = useMemo(
+    () => items.filter((i) => i.status === "keep").length,
+    [items]
+  );
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
-    for (const item of items) {
+    for (const item of scopedItems) {
       for (const t of item.tags) {
         map.set(t, (map.get(t) ?? 0) + 1);
       }
@@ -788,7 +1460,7 @@ export default function App() {
     return Array.from(map.entries())
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  }, [items]);
+  }, [scopedItems]);
 
   const refreshCacheStats = useCallback(() => {
     invoke<CacheStats>("get_cache_stats")
@@ -818,15 +1490,52 @@ export default function App() {
       dirPaths: string[],
       isRecursive: boolean,
       projectId: string | null = null,
-      focusFile?: string | null
+      focusFile?: string | null,
+      initialSubdirFilter?: SubdirFilter | null
     ) => {
+      if (lastPosTimerRef.current) {
+        window.clearTimeout(lastPosTimerRef.current);
+        lastPosTimerRef.current = null;
+      }
+      if (
+        !suppressLastPosRef.current &&
+        selectedIdRef.current &&
+        activePathsRef.current.length > 0
+      ) {
+        const prevItem = itemsRef.current.find(
+          (i) => i.id === selectedIdRef.current
+        );
+        if (prevItem) {
+          commitLastPosition(
+            prevItem.id,
+            prevItem.base_name,
+            activePathsRef.current,
+            activeProjectIdRef.current,
+            true
+          );
+        }
+      }
+      suppressLastPosRef.current = false;
+      initialAutoIdRef.current = null;
+      setResumePrompt(null);
+
       await flushPendingSaves();
+      const sessionId = ++loadSessionRef.current;
+      invoke("cancel_folder_prewarm").catch(() => {});
+      if (prewarmHideTimerRef.current) {
+        window.clearTimeout(prewarmHideTimerRef.current);
+        prewarmHideTimerRef.current = null;
+      }
+      setPrewarmProgress(null);
+      setScanProgress(null);
+
       const cleaned = Array.from(
         new Set(dirPaths.map((d) => d.trim()).filter(Boolean))
       );
-      setActivePaths(cleaned);
-      setActiveProjectId(projectId);
       if (cleaned.length === 0) {
+        setActivePaths([]);
+        setActiveProjectId(projectId);
+        setSubdirFilter(null);
         setItems([]);
         setSelectedId(null);
         setSelectedIds([]);
@@ -834,30 +1543,171 @@ export default function App() {
         return;
       }
 
+      const projObj = projectId
+        ? libraryRef.current.projects.find((p) => p.id === projectId)
+        : null;
+
+      try {
+        const existMap = await invoke<Record<string, boolean>>("check_paths_exist", {
+          paths: cleaned,
+        });
+        if (sessionId !== loadSessionRef.current) return;
+        const missing = cleaned.filter((p) => existMap[p] === false);
+        const valid = cleaned.filter((p) => existMap[p] !== false);
+        if (missing.length > 0) {
+          setMissingPaths((prev) => {
+            const next = new Set(prev);
+            for (const m of missing) next.add(normPath(m));
+            for (const v of valid) next.delete(normPath(v));
+            return next;
+          });
+          setRelocateRequest({
+            mode: projectId ? "project" : "single",
+            missingPaths: missing,
+            validPaths: valid,
+            projectId,
+            projectName: projObj?.name ?? null,
+            focusFile,
+          });
+          return;
+        }
+      } catch {
+        // Proceed cleanly to scan if existence probe fails
+      }
+
+      const targetScopeKey = buildViewScopeKey(
+        projectId,
+        cleaned,
+        initialSubdirFilter ?? null,
+      );
+      const targetPrefs = loadFolderViewPrefs(targetScopeKey);
+      setSortKey(targetPrefs.sortKey);
+      setSortDir(targetPrefs.sortDir);
+      setGroupBy(targetPrefs.groupBy);
+      sortKeyRef.current = targetPrefs.sortKey;
+      sortDirRef.current = targetPrefs.sortDir;
+      groupByRef.current = targetPrefs.groupBy;
+
+      setActivePaths(cleaned);
+      setActiveProjectId(projectId);
+      setSubdirFilter(initialSubdirFilter ?? null);
       setLoading(true);
       setErrorMsg("");
       try {
         const scanned = await invoke<MediaItem[]>("scan_folders", {
           dirPaths: cleaned,
           recursive: isRecursive,
+          sessionId,
         });
+        if (sessionId !== loadSessionRef.current) return;
         setItems(scanned);
-        let initialId = scanned.length > 0 ? scanned[0].id : null;
+        const ordered = sortMediaItems(
+          scanned,
+          sortKeyRef.current,
+          sortDirRef.current
+        );
+        const hasInitialMatch = Boolean(
+          initialSubdirFilter &&
+            ordered.some((i) => matchesSubdirFilter(i.dir_path, initialSubdirFilter))
+        );
+        const effectiveOrdered =
+          hasInitialMatch && initialSubdirFilter
+            ? ordered.filter((i) =>
+                matchesSubdirFilter(i.dir_path, initialSubdirFilter)
+              )
+            : ordered;
+        let initialId =
+          effectiveOrdered.length > 0
+            ? effectiveOrdered[0].id
+            : ordered.length > 0
+            ? ordered[0].id
+            : null;
+        let matchedFocus = false;
         if (focusFile) {
-          const found = scanned.find(
+          const found = ordered.find(
             (i) =>
               i.jpg_path === focusFile ||
               i.raw_path === focusFile ||
               i.video_path === focusFile
           );
-          if (found) initialId = found.id;
+          if (found) {
+            initialId = found.id;
+            matchedFocus = true;
+          }
         }
+
+        // Resolve resume candidate BEFORE syncHistoryProgress updates libraryRef
+        let candidateResume: {
+          itemId: string;
+          itemName: string;
+          index: number;
+          total: number;
+        } | null = null;
+        if (!matchedFocus && !hasInitialMatch && ordered.length > 1) {
+          const prevHistEntry =
+            !projectId && cleaned.length === 1
+              ? libraryRef.current.history.find(
+                  (h) => normPath(h.path) === normPath(cleaned[0])
+                )
+              : undefined;
+          const savedLastId = projectId
+            ? (projObj?.last_item_id ?? null)
+            : (prevHistEntry?.last_item_id ?? null);
+          const savedLastName = projectId
+            ? (projObj?.last_item_name ?? null)
+            : (prevHistEntry?.last_item_name ?? null);
+          const reviewedCount = ordered.filter((i) => i.status !== "pending").length;
+          const wasReviewedFolder =
+            reviewedCount > 0 || (prevHistEntry?.reviewed ?? 0) > 0;
+
+          let targetIdx = -1;
+          if (savedLastId) {
+            targetIdx = ordered.findIndex(
+              (i) =>
+                i.id === savedLastId ||
+                i.id.toLowerCase() === savedLastId.toLowerCase()
+            );
+          }
+          if (targetIdx < 0 && savedLastName) {
+            targetIdx = ordered.findIndex((i) => i.base_name === savedLastName);
+          }
+          if (targetIdx < 0 && wasReviewedFolder && reviewedCount > 0) {
+            let lastRevIdx = -1;
+            for (let idx = ordered.length - 1; idx >= 0; idx--) {
+              if (ordered[idx].status !== "pending") {
+                lastRevIdx = idx;
+                break;
+              }
+            }
+            if (lastRevIdx >= 0) {
+              targetIdx =
+                lastRevIdx + 1 < ordered.length ? lastRevIdx + 1 : lastRevIdx;
+            }
+          }
+
+          if (targetIdx > 0 && ordered[targetIdx].id !== initialId) {
+            candidateResume = {
+              itemId: ordered[targetIdx].id,
+              itemName: ordered[targetIdx].base_name,
+              index: targetIdx,
+              total: ordered.length,
+            };
+          }
+        }
+
+        if (candidateResume) {
+          suppressLastPosRef.current = true;
+          setResumePrompt(candidateResume);
+        } else {
+          suppressLastPosRef.current = false;
+          setResumePrompt(null);
+        }
+
+        initialAutoIdRef.current = initialId;
         setSelectedId(initialId);
         setSelectedIds(initialId ? [initialId] : []);
+        setGridScrollResetKey((k) => k + 1);
 
-        const projObj = projectId
-          ? libraryRef.current.projects.find((p) => p.id === projectId)
-          : null;
         const pathSep = cleaned[0].includes("\\") ? "\\" : "/";
         const parentDir = cleaned[0].replace(/[\\/][^\\/]+$/, "");
         setExtractDir(
@@ -865,6 +1715,10 @@ export default function App() {
             ? `${parentDir ? `${parentDir}${pathSep}` : pathSep}${projObj.name}_Selected`
             : `${cleaned[0]}_Selected`
         );
+        setSubdirFilter(hasInitialMatch && initialSubdirFilter ? initialSubdirFilter : null);
+        setTypeFilter("all");
+        setStatusFilter("all");
+        setSearchQuery("");
         setTagFilter(null);
         setRatingFilter(0);
         setColorFilter("");
@@ -876,11 +1730,45 @@ export default function App() {
         setAiResultsMap({});
         setAiBurstPick(null);
         setBurstStackingOn(false);
+        setOnlyShowBursts(false);
         setUndoStack([]);
         setRedoStack([]);
         resetZoom();
 
         syncHistoryProgress(cleaned, scanned, true, true);
+
+        if (scanned.length > 0) {
+          const prioritizedScanned =
+            hasInitialMatch && initialSubdirFilter
+              ? [
+                  ...scanned.filter((i) =>
+                    matchesSubdirFilter(i.dir_path, initialSubdirFilter)
+                  ),
+                  ...scanned.filter(
+                    (i) => !matchesSubdirFilter(i.dir_path, initialSubdirFilter)
+                  ),
+                ]
+              : scanned;
+          const prewarmItems = prioritizedScanned.map((i) => ({
+            id: i.id,
+            root_dir: i.root_dir,
+            media_type: i.media_type,
+            jpg_path: i.jpg_path,
+            raw_path: i.raw_path,
+            video_path: i.video_path,
+            needs_exif:
+              (i.media_type === "image" &&
+                !i.camera &&
+                !i.lens &&
+                !i.focal_length &&
+                !i.date_taken) ||
+              (i.media_type === "video" && (!i.camera || !i.date_taken)),
+          }));
+          invoke("start_folder_prewarm", {
+            sessionId,
+            items: prewarmItems,
+          }).catch(() => {});
+        }
 
         // Low-priority RAW preview prefetch for first 8 RAW-only items
         const rawPrefetch = scanned
@@ -894,13 +1782,18 @@ export default function App() {
         }
         refreshCacheStats();
       } catch (err) {
-        setItems([]);
-        setErrorMsg(String(err));
+        if (sessionId === loadSessionRef.current) {
+          setItems([]);
+          setErrorMsg(String(err));
+        }
       } finally {
-        setLoading(false);
+        if (sessionId === loadSessionRef.current) {
+          setLoading(false);
+          setScanProgress(null);
+        }
       }
     },
-    [resetZoom, refreshCacheStats, syncHistoryProgress, flushPendingSaves]
+    [resetZoom, refreshCacheStats, syncHistoryProgress, flushPendingSaves, commitLastPosition]
   );
 
   const loadDirectory = useCallback(
@@ -959,15 +1852,59 @@ export default function App() {
   };
 
   const handleOpenProject = useCallback(
-    async (projectId: string) => {
+    async (projectId: string, initialSubdirPath?: string | null) => {
       const proj = libraryRef.current.projects.find((p) => p.id === projectId);
       if (!proj) return;
       if (proj.folders.length === 0) {
         setActiveProjectId(proj.id);
         setActivePaths([]);
+        setSubdirFilter(null);
         setItems([]);
         setErrorMsg("");
         showToast(`项目「${proj.name}」暂无文件夹，请在左侧“添加文件夹”`);
+        return;
+      }
+      if (initialSubdirPath) {
+        if (!recursive) {
+          setRecursive(true);
+        }
+        const nextFilter: SubdirFilter = {
+          path: initialSubdirPath,
+          exact: false,
+        };
+        if (
+          activeProjectIdRef.current === projectId &&
+          recursive &&
+          activePathsRef.current.length > 0
+        ) {
+          const curF = subdirFilterRef.current;
+          if (
+            curF &&
+            !curF.exact &&
+            normPath(curF.path) === normPath(initialSubdirPath)
+          ) {
+            handleSelectSubdirFilter(null);
+          } else {
+            handleSelectSubdirFilter(nextFilter);
+          }
+          return;
+        }
+        await loadDirectories(
+          proj.folders.map((f) => f.path),
+          true,
+          proj.id,
+          null,
+          nextFilter
+        );
+        return;
+      }
+      if (
+        activeProjectIdRef.current === projectId &&
+        activePathsRef.current.length > 0
+      ) {
+        if (subdirFilterRef.current !== null) {
+          handleSelectSubdirFilter(null);
+        }
         return;
       }
       await loadDirectories(
@@ -976,7 +1913,7 @@ export default function App() {
         proj.id
       );
     },
-    [loadDirectories, recursive, showToast]
+    [loadDirectories, handleSelectSubdirFilter, recursive, showToast]
   );
 
   const handleCreateProject = useCallback(
@@ -1025,6 +1962,7 @@ export default function App() {
       if (activeProjectId === projectId) {
         setActiveProjectId(null);
         setActivePaths([]);
+        setSubdirFilter(null);
         setItems([]);
       }
       showToast("已删除项目（原文件夹与文件不受影响）");
@@ -1058,8 +1996,23 @@ export default function App() {
             }
           : p
       );
-      persistLibrary({ ...cur, projects: updatedProjects }, true);
-      showToast(`已加入项目「${proj.name}」`);
+      const nextStore: LibraryStore = { ...cur, projects: updatedProjects };
+      persistLibrary(nextStore, true);
+      refreshProjectSubdirs(nextStore, true);
+      invoke<Record<string, SubdirEntry[]>>("list_subdirectories_batch", {
+        paths: [targetPath],
+      })
+        .then((res) => {
+          const subs = res[targetPath!] ?? [];
+          if (subs.length > 0) {
+            showToast(`已加入项目「${proj.name}」（自动识别 ${subs.length} 个子目录）`);
+          } else {
+            showToast(`已加入项目「${proj.name}」`);
+          }
+        })
+        .catch(() => {
+          showToast(`已加入项目「${proj.name}」`);
+        });
 
       if (activeProjectId === projectId) {
         const nextFolders = [
@@ -1069,7 +2022,7 @@ export default function App() {
         await loadDirectories(nextFolders, recursive, projectId);
       }
     },
-    [persistLibrary, activeProjectId, loadDirectories, recursive, showToast]
+    [persistLibrary, refreshProjectSubdirs, activeProjectId, loadDirectories, recursive, showToast]
   );
 
   const handleUpdateProjectFolderNote = useCallback(
@@ -1118,6 +2071,7 @@ export default function App() {
       if (activeProjectId === projectId) {
         if (remaining.length === 0) {
           setActivePaths([]);
+          setSubdirFilter(null);
           setItems([]);
         } else {
           await loadDirectories(remaining, recursive, projectId);
@@ -1367,11 +2321,10 @@ export default function App() {
   const handleCompareBurst = useCallback(
     (members: MediaItem[]) => {
       if (members.length < 2) return;
-      const picked = members.slice(0, 4);
-      setSelectedIds(picked.map((m) => m.id));
-      setSelectedId(picked[0].id);
+      setSelectedIds(members.map((m) => m.id));
+      setSelectedId(members[0].id);
       setViewMode("compare");
-      const missing = picked
+      const missing = members
         .filter((i) => !sharpnessMap[i.id])
         .map((i) => ({ id: i.id, jpg_path: i.jpg_path, raw_path: i.raw_path }));
       if (missing.length > 0) {
@@ -1592,6 +2545,12 @@ export default function App() {
               entry.prevDescription !== undefined
                 ? entry.prevDescription
                 : item.description,
+            rotation:
+              entry.prevRotation !== undefined ? entry.prevRotation : item.rotation,
+            flip_h:
+              entry.prevFlipH !== undefined ? entry.prevFlipH : item.flip_h,
+            flip_v:
+              entry.prevFlipV !== undefined ? entry.prevFlipV : item.flip_v,
           }
         : item;
     });
@@ -1623,6 +2582,12 @@ export default function App() {
               entry.nextDescription !== undefined
                 ? entry.nextDescription
                 : item.description,
+            rotation:
+              entry.nextRotation !== undefined ? entry.nextRotation : item.rotation,
+            flip_h:
+              entry.nextFlipH !== undefined ? entry.nextFlipH : item.flip_h,
+            flip_v:
+              entry.nextFlipV !== undefined ? entry.nextFlipV : item.flip_v,
           }
         : item;
     });
@@ -1730,6 +2695,116 @@ export default function App() {
       }
     },
     [items, pushUndo, persistChanges]
+  );
+
+  const updateItemsTransform = useCallback(
+    (targetIds: string[], action: TransformAction) => {
+      const labels: Record<TransformAction, string> = {
+        cw90: "顺时针旋转 90°",
+        ccw90: "逆时针旋转 90°",
+        rot180: "旋转 180°",
+        flipH: "左右水平翻转",
+        flipV: "上下垂直翻转",
+        reset: "已还原方向",
+      };
+      const idSet = new Set(targetIds);
+      const entries: HistoryEntry[] = [];
+      const changedIds: string[] = [];
+      const nextItems = items.map((item) => {
+        if (!idSet.has(item.id)) return item;
+        const prevRot = normalizeRotation(item.rotation);
+        const prevFH = Boolean(item.flip_h);
+        const prevFV = Boolean(item.flip_v);
+        const next = applyTransformAction(item, action);
+        if (
+          prevRot === next.rotation &&
+          prevFH === next.flip_h &&
+          prevFV === next.flip_v
+        ) {
+          return item;
+        }
+        entries.push({
+          id: item.id,
+          prevStatus: item.status,
+          nextStatus: item.status,
+          prevTags: item.tags,
+          nextTags: item.tags,
+          prevRotation: prevRot,
+          nextRotation: next.rotation,
+          prevFlipH: prevFH,
+          nextFlipH: next.flip_h,
+          prevFlipV: prevFV,
+          nextFlipV: next.flip_v,
+        });
+        changedIds.push(item.id);
+        return {
+          ...item,
+          rotation: next.rotation,
+          flip_h: next.flip_h,
+          flip_v: next.flip_v,
+        };
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, changedIds);
+        showToast(
+          changedIds.length > 1
+            ? `已为 ${changedIds.length} 项应用：${labels[action]}`
+            : labels[action]
+        );
+      }
+    },
+    [items, pushUndo, persistChanges, showToast]
+  );
+
+  const handleCommitComparePick = useCallback(
+    (keepId: string, rejectIds: string[]) => {
+      const rejectSet = new Set(rejectIds);
+      const entries: HistoryEntry[] = [];
+      const changedIds: string[] = [];
+      let keepName = "";
+      const nextItems = items.map((item) => {
+        if (item.id === keepId) {
+          keepName = item.base_name;
+          if (item.status !== "keep") {
+            entries.push({
+              id: item.id,
+              prevStatus: item.status,
+              nextStatus: "keep",
+              prevTags: item.tags,
+              nextTags: item.tags,
+            });
+            changedIds.push(item.id);
+            return { ...item, status: "keep" as MediaStatus };
+          }
+          return item;
+        }
+        if (rejectSet.has(item.id) && item.status !== "reject") {
+          entries.push({
+            id: item.id,
+            prevStatus: item.status,
+            nextStatus: "reject",
+            prevTags: item.tags,
+            nextTags: item.tags,
+          });
+          changedIds.push(item.id);
+          return { ...item, status: "reject" as MediaStatus };
+        }
+        return item;
+      });
+      if (entries.length > 0) {
+        pushUndo(entries);
+        setItems(nextItems);
+        persistChanges(nextItems, changedIds);
+        setSelectedId(keepId);
+        showToast(`已保留 ${keepName || "选中照片"}，其余 ${rejectIds.length} 张标记为去除`);
+      } else if (keepName) {
+        setSelectedId(keepId);
+        showToast(`${keepName} 已为保留，其余照片已为去除状态`);
+      }
+    },
+    [items, pushUndo, persistChanges, showToast]
   );
 
   const handleConfirmTrash = useCallback(async () => {
@@ -2063,14 +3138,29 @@ export default function App() {
       }
 
       if (e.key === "Escape") {
+        if (viewMode === "single") {
+          if (scale > 1.05) {
+            e.preventDefault();
+            resetZoom();
+            return;
+          }
+          if (selectedIds.length > 1) {
+            e.preventDefault();
+            setSelectedIds(activeItem ? [activeItem.id] : []);
+            return;
+          }
+          e.preventDefault();
+          setViewMode(prevNonSingleViewRef.current);
+          return;
+        }
         if (selectedIds.length > 1) {
           e.preventDefault();
           setSelectedIds(activeItem ? [activeItem.id] : []);
           return;
         }
-        if (viewMode === "single" && scale > 1.05) {
+        if (viewMode === "compare") {
           e.preventDefault();
-          resetZoom();
+          setViewMode("grid");
           return;
         }
       }
@@ -2250,6 +3340,13 @@ export default function App() {
             });
           }
           break;
+        case "r":
+        case "R":
+          if (!e.ctrlKey && !e.metaKey && !e.altKey && actionTargetIds.length > 0) {
+            e.preventDefault();
+            updateItemsTransform(actionTargetIds, e.shiftKey ? "ccw90" : "cw90");
+          }
+          break;
         case "l":
         case "L":
           e.preventDefault();
@@ -2317,6 +3414,7 @@ export default function App() {
     handleRedo,
     updateItemsStatus,
     updateItemsRating,
+    updateItemsTransform,
     showToast,
     viewMode,
     showInspector,
@@ -2463,6 +3561,7 @@ export default function App() {
     setShowTutorial(false);
     setActivePaths([]);
     setActiveProjectId(null);
+    setSubdirFilter(null);
     setItems([]);
     setSelectedId(null);
     setSelectedIds([]);
@@ -2584,7 +3683,8 @@ export default function App() {
       case "open_folder": {
         const dirPath = String(args.dir_path ?? "").trim();
         if (!dirPath) throw new Error("缺少 dir_path");
-        const rec = Boolean(args.recursive);
+        const rec =
+          args.recursive === undefined ? recursive : Boolean(args.recursive);
         const focusFile =
           typeof args.focus_file === "string" ? args.focus_file : null;
         await loadDirectories([dirPath], rec, null, focusFile);
@@ -2859,12 +3959,12 @@ export default function App() {
             size="md"
             onClick={() => setShowIngestModal(true)}
             title="从 SD / CFexpress 等存储卡一键拷入本地硬盘并直接审片"
-            icon={<HardDriveDownload className="w-4 h-4 text-[var(--cds-text-accent)]" />}
+            icon={<HardDriveDownload className="w-4 h-4 text-[var(--cds-text-accent)] shrink-0" />}
           >
-            一键拷卡
+            <span className="hidden xl:inline">一键拷卡</span>
           </CdsButton>
 
-          <div className="shrink-0 pl-2 border-l border-[var(--cds-alpha-2)] hidden md:block">
+          <div className="shrink-0 pl-2 border-l border-[var(--cds-alpha-2)] hidden lg:block">
             <ToggleSwitch
               checked={recursive}
               onChange={(next) => {
@@ -2898,7 +3998,7 @@ export default function App() {
             ariaLabel="视图模式切换"
             value={viewMode}
             onChange={setViewMode}
-            className="w-[206px] 2xl:w-[240px] shrink-0"
+            className="w-[252px] xl:w-[270px] shrink-0"
             tabs={[
               { id: "grid", label: "网格相册" },
               { id: "single", label: "大图精审" },
@@ -2913,18 +4013,19 @@ export default function App() {
             <select
               aria-label="排序依据"
               value={sortKey}
-              onChange={(e) => setSortKey(e.target.value as SortKey)}
+              onChange={(e) => handleChangeSortKey(e.target.value as SortKey)}
               className="bg-transparent text-[13px] text-[var(--cds-text-secondary)] outline-none cursor-pointer pl-1.5 pr-0.5 h-8 rounded-full"
             >
-              <option value="name">名称</option>
-              <option value="modified">时间</option>
-              <option value="rating">星级</option>
-              <option value="size">大小</option>
+              {(Object.keys(SORT_KEY_LABELS) as SortKey[]).map((k) => (
+                <option key={k} value={k}>
+                  {SORT_KEY_LABELS[k]}
+                </option>
+              ))}
             </select>
             <button
               type="button"
               aria-label="切换升序降序"
-              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+              onClick={handleToggleSortDir}
               className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer"
               title={sortDir === "asc" ? "当前升序" : "当前降序"}
             >
@@ -2932,7 +4033,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="relative flex-1 min-w-[96px] max-w-[200px]">
+          <div className="relative flex-1 min-w-[88px] max-w-[220px]">
             <Search className="w-4 h-4 text-[var(--cds-text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -2957,7 +4058,7 @@ export default function App() {
 
         {/* Trailing Group: History + Utilities + AI + Inspector + Single Primary CTA */}
         <div className="flex items-center gap-1 shrink-0">
-          <div className="hidden lg:flex items-center gap-0.5 pr-1 border-r border-[var(--cds-alpha-2)]">
+          <div className="hidden xl:flex items-center gap-0.5 pr-1 border-r border-[var(--cds-alpha-2)]">
             <CdsButton
               variant="ghost"
               size="iconSm"
@@ -3036,7 +4137,7 @@ export default function App() {
               ) : undefined
             }
           >
-            <span className="hidden xl:inline">AI 审片</span>
+            <span className="hidden 2xl:inline">AI 审片</span>
           </CdsButton>
 
           <CdsButton
@@ -3049,14 +4150,14 @@ export default function App() {
           />
 
           <CdsButton
-            variant={stats.keep > 0 ? "accent" : "secondary"}
+            variant={stats.keep > 0 || allKeepCount > 0 ? "accent" : "secondary"}
             size="md"
             data-tour="extract-btn"
-            disabled={stats.keep === 0 && filteredItems.length === 0}
+            disabled={allKeepCount === 0 && filteredItems.length === 0}
             onClick={() => {
               setExtractResult(null);
               setExtractProgress(null);
-              if (stats.keep === 0 && filteredItems.length > 0) {
+              if (allKeepCount === 0 && filteredItems.length > 0) {
                 setExtractScope("filtered_all");
               } else {
                 setExtractScope("keep_all");
@@ -3092,8 +4193,10 @@ export default function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {/* Left Sidebar */}
         {showSidebar && (
-          <Sidebar
-            typeFilter={typeFilter}
+          <>
+            <Sidebar
+              width={effectiveSidebarWidth}
+              typeFilter={typeFilter}
             setTypeFilter={setTypeFilter}
             statusFilter={statusFilter}
             setStatusFilter={setStatusFilter}
@@ -3114,7 +4217,7 @@ export default function App() {
             dateOptions={dateOptions}
             onResetFilters={resetAllFilters}
             onTrashRejected={() => {
-              const rej = items.filter((i) => i.status === "reject");
+              const rej = scopedItems.filter((i) => i.status === "reject");
               if (rej.length > 0) setPendingTrashItems(rej);
             }}
             stats={stats}
@@ -3126,7 +4229,14 @@ export default function App() {
             projects={library.projects}
             history={library.history}
             onOpenFolder={(p) => loadDirectory(p, recursive)}
-            onOpenProject={handleOpenProject}
+            onOpenProject={(pId) => handleOpenProject(pId)}
+            onOpenProjectSubdir={(pId, subPath) => handleOpenProject(pId, subPath)}
+            subdirFilter={subdirFilter}
+            onSelectSubdirFilter={handleSelectSubdirFilter}
+            projectSubdirsMap={projectSubdirsMap}
+            liveSubdirStatsMap={liveSubdirStatsMap}
+            activeSubdirs={activeSubdirs}
+            allItemsCount={items.length}
             onCreateProject={handleCreateProject}
             onUpdateProjectMeta={handleUpdateProjectMeta}
             onDeleteProject={handleDeleteProject}
@@ -3135,7 +4245,44 @@ export default function App() {
             onRemoveFolderFromProject={handleRemoveFolderFromProject}
             onUpdateHistoryNote={handleUpdateHistoryNote}
             onRemoveHistoryEntry={handleRemoveHistoryEntry}
+            missingPaths={missingPaths}
+            onRelocateFolder={(path, projId) => {
+              const pObj = projId
+                ? libraryRef.current.projects.find((pr) => pr.id === projId)
+                : null;
+              setRelocateRequest({
+                mode: "single",
+                missingPaths: [path],
+                validPaths: [],
+                projectId: projId ?? null,
+                projectName: pObj?.name ?? null,
+              });
+            }}
           />
+            <VerticalPaneResizer
+              ariaLabel="调整左侧边栏宽度"
+              title="左右拖动调整左侧边栏宽度（双击还原默认）"
+              onDragStart={() => {
+                dragStartSidebarWRef.current = effectiveSidebarWidth;
+              }}
+              onDragDelta={(dx) => {
+                const maxAllowed = Math.min(
+                  MAX_SIDEBAR_W,
+                  Math.max(
+                    MIN_SIDEBAR_W,
+                    windowWidth - MIN_CENTER_W - (showInspector ? effectiveInspectorWidth : 0)
+                  )
+                );
+                setSidebarWidth(
+                  Math.max(
+                    MIN_SIDEBAR_W,
+                    Math.min(maxAllowed, Math.round(dragStartSidebarWRef.current + dx))
+                  )
+                );
+              }}
+              onReset={() => setSidebarWidth(DEFAULT_SIDEBAR_W)}
+            />
+          </>
         )}
 
         {/* Center Stage */}
@@ -3144,12 +4291,166 @@ export default function App() {
           data-tour="stage"
           className="bg-surface-0 flex-1 h-full flex flex-col min-w-0 relative"
         >
+          {!loading &&
+            !errorMsg &&
+            items.length > 0 &&
+            prewarmProgress &&
+            prewarmProgress.total > 0 && (
+              <div
+                style={{ borderBottomWidth: "var(--cds-ring-hairline)" }}
+                className="shrink-0 h-8 px-4 border-b border-[var(--cds-border)] bg-surface-1 flex items-center gap-3 z-20"
+              >
+                <div className="flex items-center gap-1.5 text-[12px] text-[var(--cds-text-secondary)] shrink-0">
+                  {prewarmProgress.done ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Loader2 className="w-3.5 h-3.5 text-[var(--cds-text-accent)] animate-spin" />
+                  )}
+                  <span className="font-medium">
+                    {prewarmProgress.done ? "预览加载完成" : "正在加载照片预览"}
+                  </span>
+                </div>
+                <div className="flex-1 max-w-[360px] h-1.5 rounded-full bg-[var(--cds-alpha-1)] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      prewarmProgress.done
+                        ? "bg-emerald-500"
+                        : "bg-[var(--cds-fill-accent)]"
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (prewarmProgress.loaded / prewarmProgress.total) * 100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)] shrink-0">
+                  {prewarmProgress.loaded}/{prewarmProgress.total}（
+                  {Math.min(
+                    100,
+                    Math.round(
+                      (prewarmProgress.loaded / prewarmProgress.total) * 100
+                    )
+                  )}
+                  %）
+                </span>
+              </div>
+            )}
+
+          {!loading &&
+            !errorMsg &&
+            items.length > 0 &&
+            subdirFilter && (() => {
+              const subNorm = normPath(subdirFilter.path);
+              const matchedNode = activeSubdirs.find(
+                (s) =>
+                  Boolean(s.exact) === Boolean(subdirFilter.exact) &&
+                  normPath(s.path) === subNorm
+              );
+              const displaySubLabel = subdirFilter.exact
+                ? "根目录（直属文件）"
+                : matchedNode && matchedNode.rel_path !== "."
+                ? matchedNode.rel_path
+                : folderBaseName(subdirFilter.path);
+              return (
+                <div
+                  style={{ borderBottomWidth: "var(--cds-ring-hairline)" }}
+                  className="shrink-0 h-8 px-4 border-b border-[var(--cds-border)] bg-surface-1 flex items-center justify-between gap-3 z-20"
+                >
+                  <div className="flex items-center gap-2 min-w-0 text-[12.5px] text-[var(--cds-text-secondary)]">
+                    <FolderOpen className="w-3.5 h-3.5 text-[var(--cds-text-accent)] shrink-0" />
+                    <span className="truncate">
+                      当前子目录：
+                      <strong className="text-[var(--cds-text-primary)] font-medium mx-1">
+                        {displaySubLabel}
+                      </strong>
+                      <span className="font-mono tabular-nums text-[var(--cds-text-muted)]">
+                        ({scopedItems.length} 项)
+                      </span>
+                    </span>
+                  </div>
+                  <CdsButton
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => handleSelectSubdirFilter(null)}
+                  >
+                    查看全部 ({items.length})
+                  </CdsButton>
+                </div>
+              );
+            })()}
+
+          {!loading &&
+            !errorMsg &&
+            items.length > 0 &&
+            resumePrompt && (
+              <div
+                style={{ borderBottomWidth: "var(--cds-ring-hairline)" }}
+                className="shrink-0 h-9 px-4 border-b border-[var(--cds-border)] bg-surface-1 flex items-center justify-between gap-3 z-20"
+              >
+                <div className="flex items-center gap-2 min-w-0 text-[12.5px] text-[var(--cds-text-secondary)]">
+                  <Clock className="w-3.5 h-3.5 text-[var(--cds-text-accent)] shrink-0" />
+                  <span className="truncate">
+                    上次审片位置：
+                    <strong className="font-mono text-[var(--cds-text-primary)] font-medium mx-1">
+                      {resumePrompt.itemName}
+                    </strong>
+                    <span className="font-mono tabular-nums text-[var(--cds-text-muted)]">
+                      （第 {resumePrompt.index + 1}/{resumePrompt.total} 张）
+                    </span>
+                    ，是否回到上次位置？
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <CdsButton
+                    variant="accent"
+                    size="xs"
+                    onClick={() => {
+                      const target = resumePrompt;
+                      if (!target) return;
+                      suppressLastPosRef.current = false;
+                      setSelectedId(target.itemId);
+                      setSelectedIds([target.itemId]);
+                      setGridJumpTrigger((n) => n + 1);
+                      setResumePrompt(null);
+                    }}
+                  >
+                    是，回到上次位置
+                  </CdsButton>
+                  <CdsButton
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      suppressLastPosRef.current = false;
+                      setResumePrompt(null);
+                      if (activeItem) {
+                        commitLastPosition(
+                          activeItem.id,
+                          activeItem.base_name,
+                          activePaths,
+                          activeProjectId,
+                          false
+                        );
+                      }
+                    }}
+                  >
+                    留在第一张
+                  </CdsButton>
+                </div>
+              </div>
+            )}
+
           {loading ? (
             <div className="flex-1 flex items-center justify-center p-6 bg-surface-0">
               <div className="cds-dialog-surface bg-surface-2 w-80 rounded-2xl p-6 flex flex-col items-center gap-3.5">
                 <div className="w-10 h-10 rounded-full border-2 border-[var(--cds-alpha-2)] border-t-[var(--cds-fill-accent)] animate-spin" />
-                <div className="text-[13px] font-medium text-[var(--cds-text-primary)]">
-                  正在扫描文件夹并加载预览…
+                <div className="text-[13px] font-medium text-[var(--cds-text-primary)] text-center">
+                  {scanProgress && scanProgress.scanned > 0
+                    ? `正在扫描「${scanProgress.dirName}」… 已发现 ${scanProgress.scanned} 项`
+                    : "正在扫描文件夹…"}
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-[var(--cds-alpha-1)] overflow-hidden">
                   <div className="w-1/3 h-full rounded-full bg-[var(--cds-fill-accent)] cds-progress-bar" />
@@ -3254,16 +4555,31 @@ export default function App() {
                     <div className="space-y-1.5">
                       {library.history.slice(0, 5).map((entry) => {
                         const base = folderBaseName(entry.path);
+                        const isMiss = missingPaths.has(normPath(entry.path));
                         return (
                           <button
                             key={entry.path}
                             type="button"
                             onClick={() => loadDirectory(entry.path, recursive)}
-                            title={entry.path}
+                            title={
+                              isMiss
+                                ? `${entry.path}\n⚠ 原路径已移动或失效，点击重新选择文件夹`
+                                : entry.path
+                            }
                             className="cds-press w-full px-3 h-10 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-left text-[13.5px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] flex items-center justify-between gap-2 cursor-pointer"
                           >
-                            <span className="truncate font-medium">
-                              {entry.note.trim() ? `${entry.note} (${base})` : base}
+                            <span className="flex items-center gap-2 min-w-0">
+                              {isMiss && (
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[var(--cds-status-warn)]" />
+                              )}
+                              <span className="truncate font-medium">
+                                {entry.note.trim() ? `${entry.note} (${base})` : base}
+                              </span>
+                              {isMiss && (
+                                <span className="shrink-0 px-1.5 py-0.5 rounded text-[10.5px] font-medium bg-[var(--cds-status-warn-bg)] text-[var(--cds-status-warn)]">
+                                  路径失效
+                                </span>
+                              )}
                             </span>
                             {entry.total > 0 && (
                               <span className="font-mono text-[12px] tabular-nums text-[var(--cds-text-muted)] shrink-0">
@@ -3315,7 +4631,20 @@ export default function App() {
                 totalCount={items.length}
                 burstGroupCount={visibleBurstGroupCount}
                 burstStackingOn={burstStackingOn}
-                onToggleBurstStacking={() => setBurstStackingOn((v) => !v)}
+                onToggleBurstStacking={() =>
+                  setBurstStackingOn((v) => {
+                    if (v) setOnlyShowBursts(false);
+                    return !v;
+                  })
+                }
+                onlyShowBursts={onlyShowBursts}
+                onToggleOnlyShowBursts={() => setOnlyShowBursts((v) => !v)}
+                sortKey={sortKey}
+                sortDir={sortDir}
+                groupBy={groupBy}
+                onChangeSortKey={handleChangeSortKey}
+                onToggleSortDir={handleToggleSortDir}
+                onChangeGroupBy={handleChangeGroupBy}
                 onToggleBurstExpand={(burstId) =>
                   setExpandedBursts((prev) => ({
                     ...prev,
@@ -3335,6 +4664,12 @@ export default function App() {
                 onSelectAll={() =>
                   setSelectedIds(filteredItems.map((i) => i.id))
                 }
+                onSelectIds={(ids) => {
+                  if (ids.length > 0) {
+                    setSelectedId(ids[0]);
+                    setSelectedIds(ids);
+                  }
+                }}
                 onInvertSelection={() => {
                   const current = new Set(selectedIds);
                   setSelectedIds(
@@ -3353,6 +4688,8 @@ export default function App() {
                   updateItemsStatus([id], status, false)
                 }
                 onContextMenu={handleOpenContextMenu}
+                scrollResetKey={gridScrollResetKey}
+                jumpTrigger={gridJumpTrigger}
               />
 
               {isBatchSelected && (
@@ -3431,6 +4768,17 @@ export default function App() {
               onSetStatus={(id, status) =>
                 updateItemsStatus([id], status, false)
               }
+              onCommitComparePick={handleCommitComparePick}
+              hotkeysEnabled={
+                !showSettings &&
+                !showShortcuts &&
+                !showExtractModal &&
+                !showIngestModal &&
+                !showAiModal &&
+                !pendingTrashItems &&
+                !relocateRequest &&
+                !clientMode
+              }
               onOpenSingle={(id) => {
                 setSelectedId(id);
                 setSelectedIds([id]);
@@ -3453,9 +4801,9 @@ export default function App() {
                     {/* Responsive Single View Top Bar (never collides across narrow windows) */}
                     <div className="absolute top-3 inset-x-4 z-10 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
                       {/* Metadata Pill */}
-                      <div className="liquid-glass-clear pointer-events-auto flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] max-w-full">
+                      <div className="liquid-glass-clear pointer-events-auto flex items-center gap-2 px-3.5 h-9 rounded-full text-[13px] max-w-full overflow-hidden">
                         <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium ${
+                          className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[12px] font-medium ${
                             activeItem.status === "keep"
                               ? "bg-emerald-500/20 text-emerald-500 border border-emerald-500/35"
                               : activeItem.status === "reject"
@@ -3474,34 +4822,34 @@ export default function App() {
                             ? "去除"
                             : "未审"}
                         </span>
-                        <span className="px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)] font-mono text-[12px]">
+                        <span className="shrink-0 px-2 py-0.5 rounded-md bg-[var(--cds-alpha-1)] text-[var(--cds-text-secondary)] font-mono text-[12px]">
                           {getFormatLabel(activeItem)}
                         </span>
-                        <span className="text-[var(--cds-text-primary)] font-medium truncate max-w-[200px]">
+                        <span className="text-[var(--cds-text-primary)] font-medium truncate min-w-0 flex-1 max-w-[200px]">
                           {activeItem.base_name}
                         </span>
                         {getColorLabelMeta(activeItem.color_label) && (
                           <span
                             title={`色标: ${getColorLabelMeta(activeItem.color_label)!.name}`}
-                            className={`w-3 h-3 rounded-full ${getColorLabelMeta(activeItem.color_label)!.bgClass} ring-1 ring-white/40`}
+                            className={`shrink-0 w-3 h-3 rounded-full ${getColorLabelMeta(activeItem.color_label)!.bgClass} ring-1 ring-white/40`}
                           />
                         )}
                         {activeItem.rating > 0 && (
-                          <span className="text-amber-500 font-medium tabular-nums">
+                          <span className="shrink-0 text-amber-500 font-medium tabular-nums">
                             ★{activeItem.rating}
                           </span>
                         )}
-                        <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums">
+                        <span className="shrink-0 font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums">
                           {formatBytes(activeItem.file_size)}
                         </span>
-                        <span className="font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums border-l border-[var(--cds-alpha-2)] pl-2">
+                        <span className="shrink-0 font-mono text-[12px] text-[var(--cds-text-muted)] tabular-nums border-l border-[var(--cds-alpha-2)] pl-2">
                           {activeIndex + 1} / {filteredItems.length}
                         </span>
                       </div>
 
-                      {/* Focus Assist + Loupe + CloseUp + Zebra + Exposure Boost + Zoom Controls */}
-                      {activeItem.media_type === "image" && (
-                        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 ml-auto max-w-full">
+                      {/* Focus Assist + Loupe + CloseUp + Zebra + Exposure Boost + Rotate/Flip + Zoom Controls */}
+                      <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 ml-auto max-w-full">
+                        {activeItem.media_type === "image" && (
                           <FocusToolbarControls
                             focusAssistOn={focusAssistOn}
                             onToggleFocusAssist={() => setFocusAssistOn((v) => !v)}
@@ -3537,6 +4885,60 @@ export default function App() {
                                 : null
                             }
                           />
+                        )}
+                        <div className="liquid-glass-clear flex items-center gap-0.5 px-1.5 h-9 rounded-full shrink-0">
+                          <button
+                            type="button"
+                            title="逆时针旋转 90° (Shift+R)"
+                            onClick={() => updateItemsTransform([activeItem.id], "ccw90")}
+                            className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="顺时针旋转 90° (R)"
+                            onClick={() => updateItemsTransform([activeItem.id], "cw90")}
+                            className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer"
+                          >
+                            <RotateCw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="左右水平翻转"
+                            onClick={() => updateItemsTransform([activeItem.id], "flipH")}
+                            className={`cds-press w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                              activeItem.flip_h
+                                ? "bg-[var(--cds-fill-accent)] text-white"
+                                : "hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)]"
+                            }`}
+                          >
+                            <FlipHorizontal2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            title="上下垂直翻转"
+                            onClick={() => updateItemsTransform([activeItem.id], "flipV")}
+                            className={`cds-press w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+                              activeItem.flip_v
+                                ? "bg-[var(--cds-fill-accent)] text-white"
+                                : "hover:bg-[var(--cds-alpha-2)] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)]"
+                            }`}
+                          >
+                            <FlipVertical2 className="w-3.5 h-3.5" />
+                          </button>
+                          {hasCustomTransform(activeItem) && (
+                            <button
+                              type="button"
+                              title="还原旋转与翻转"
+                              onClick={() => updateItemsTransform([activeItem.id], "reset")}
+                              className="cds-press w-7 h-7 rounded-full hover:bg-[var(--cds-alpha-2)] flex items-center justify-center text-[var(--cds-text-accent)] cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {activeItem.media_type === "image" && (
                           <button
                             type="button"
                             onClick={() =>
@@ -3558,8 +4960,8 @@ export default function App() {
                               </>
                             )}
                           </button>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
 
                     {/* Media Content */}
@@ -3578,6 +4980,13 @@ export default function App() {
                               }
                             }}
                             onError={() => setVideoUnsupported(true)}
+                            style={{
+                              transform: buildCssTransform(
+                                activeItem.rotation,
+                                activeItem.flip_h,
+                                activeItem.flip_v
+                              ),
+                            }}
                             className="max-h-full max-w-full rounded-xl shadow-2xl outline-none"
                           />
                           {videoUnsupported && (
@@ -3621,7 +5030,7 @@ export default function App() {
                           applyAnchorZoom(scale * factor, e.clientX, e.clientY);
                         }}
                         onMouseDown={(e) => {
-                          if (!isZoomed) return;
+                          if (e.button !== 0 || !isZoomed) return;
                           dragRef.current = {
                             active: true,
                             moved: false,
@@ -3651,15 +5060,35 @@ export default function App() {
                             )
                           );
                         }}
-                        onMouseUp={() => {
+                        onMouseUp={(e) => {
+                          const wasActive = dragRef.current.active;
+                          const wasMoved = dragRef.current.moved;
                           dragRef.current.active = false;
                           setIsDragging(false);
+                          if (e.button !== 0 || !wasActive || wasMoved || !isZoomed) {
+                            return;
+                          }
+                          if ((e.target as HTMLElement).closest("button")) return;
+                          const imgRect = imgRef.current?.getBoundingClientRect();
+                          if (
+                            imgRect &&
+                            e.clientX >= imgRect.left &&
+                            e.clientX <= imgRect.right &&
+                            e.clientY >= imgRect.top &&
+                            e.clientY <= imgRect.bottom
+                          ) {
+                            justResetZoomAtRef.current = performance.now();
+                            resetZoom();
+                          }
                         }}
                         onMouseLeave={() => {
                           dragRef.current.active = false;
                           setIsDragging(false);
                         }}
                         onDoubleClick={(e) => {
+                          if (performance.now() - justResetZoomAtRef.current < 350) {
+                            return;
+                          }
                           if (isZoomed) resetZoom();
                           else applyAnchorZoom(2.4, e.clientX, e.clientY);
                         }}
@@ -3673,6 +5102,7 @@ export default function App() {
                           </div>
                         )}
                         <FocusImageStage
+                          key={activeItem.id}
                           src={activePreviewSrc}
                           alt={activeItem.base_name}
                           jpgPath={activeItem.jpg_path}
@@ -3680,6 +5110,9 @@ export default function App() {
                           scale={scale}
                           pan={pan}
                           dragging={isDragging}
+                          rotation={normalizeRotation(activeItem.rotation)}
+                          flipH={Boolean(activeItem.flip_h)}
+                          flipV={Boolean(activeItem.flip_v)}
                           showFocusPeaking={focusAssistOn && showFocusPeaking}
                           peakingColor={peakingColor}
                           peakingSensitivity={peakingSensitivity}
@@ -3845,8 +5278,33 @@ export default function App() {
 
         {/* Right Inspector Panel */}
         {showInspector && (
-          <InspectorPanel
-            item={activeItem}
+          <>
+            <VerticalPaneResizer
+              ariaLabel="调整右侧属性面板宽度"
+              title="左右拖动调整右侧属性检查器宽度（双击还原默认）"
+              onDragStart={() => {
+                dragStartInspectorWRef.current = effectiveInspectorWidth;
+              }}
+              onDragDelta={(dx) => {
+                const maxAllowed = Math.min(
+                  MAX_INSPECTOR_W,
+                  Math.max(
+                    MIN_INSPECTOR_W,
+                    windowWidth - MIN_CENTER_W - (showSidebar ? effectiveSidebarWidth : 0)
+                  )
+                );
+                setInspectorWidth(
+                  Math.max(
+                    MIN_INSPECTOR_W,
+                    Math.min(maxAllowed, Math.round(dragStartInspectorWRef.current - dx))
+                  )
+                );
+              }}
+              onReset={() => setInspectorWidth(DEFAULT_INSPECTOR_W)}
+            />
+            <InspectorPanel
+              width={effectiveInspectorWidth}
+              item={activeItem}
             selectedItems={selectedItemsList}
             tagInputRef={tagInputRef}
             suggestedTags={allTags.map((t) => t.name)}
@@ -3855,6 +5313,7 @@ export default function App() {
             onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
             onSetRating={updateItemsRating}
             onSetColorLabel={updateItemsColorLabel}
+            onTransformItems={updateItemsTransform}
             onTrashItems={(list) => {
               if (list.length > 0) setPendingTrashItems(list);
             }}
@@ -3884,6 +5343,7 @@ export default function App() {
               setShowAiModal(true);
             }}
           />
+          </>
         )}
       </div>
 
@@ -3900,6 +5360,7 @@ export default function App() {
           onSetStatus={(ids, status) => updateItemsStatus(ids, status, false)}
           onSetRating={updateItemsRating}
           onSetColorLabel={updateItemsColorLabel}
+          onTransformItems={updateItemsTransform}
           onTrashItems={(list) => {
             if (list.length > 0) setPendingTrashItems(list);
           }}
@@ -3949,7 +5410,7 @@ export default function App() {
 
       {showExtractModal && (
         <ExtractModal
-          keepCount={stats.keep}
+          keepCount={allKeepCount}
           filteredKeepCount={filteredKeepItems.length}
           filteredCount={filteredItems.length}
           extractScope={extractScope}
@@ -4033,6 +5494,84 @@ export default function App() {
           }}
           initialTab={aiModalInitialTab}
           onClose={() => setShowAiModal(false)}
+        />
+      )}
+
+      {relocateRequest && (
+        <RelocateFolderModal
+          request={relocateRequest}
+          history={library.history}
+          onClose={() => setRelocateRequest(null)}
+          onRelocatedPath={(oldPath: string, res: RelocateFolderResult) => {
+            libraryRef.current = res.updated_library;
+            setLibrary(res.updated_library);
+            refreshMissingPaths(res.updated_library, true);
+            refreshProjectSubdirs(res.updated_library, true);
+            showToast(
+              res.migrated_db_rows > 0
+                ? `已重定向文件夹，完整迁移 ${res.migrated_db_rows} 条审片记录`
+                : "已重定向至新文件夹路径"
+            );
+
+            const oldN = normPath(oldPath);
+            const nextMissing = relocateRequest.missingPaths.filter(
+              (p) => normPath(p) !== oldN
+            );
+            const nextValid = Array.from(
+              new Set([...relocateRequest.validPaths, res.new_path])
+            );
+            if (nextMissing.length === 0) {
+              const targetProjectId =
+                relocateRequest.mode === "project"
+                  ? relocateRequest.projectId
+                  : null;
+              const targetFocus = relocateRequest.focusFile;
+              setRelocateRequest(null);
+              loadDirectories(
+                nextValid,
+                recursive,
+                targetProjectId,
+                targetFocus
+              );
+            } else {
+              setRelocateRequest({
+                ...relocateRequest,
+                missingPaths: nextMissing,
+                validPaths: nextValid,
+              });
+            }
+          }}
+          onRemoveMissing={(oldPath: string, projectId: string | null) => {
+            if (projectId) {
+              handleRemoveFolderFromProject(projectId, oldPath);
+            } else {
+              handleRemoveHistoryEntry(oldPath);
+              showToast("已从历史记录中移出该失效文件夹");
+            }
+            const oldN = normPath(oldPath);
+            const nextMissing = relocateRequest.missingPaths.filter(
+              (p) => normPath(p) !== oldN
+            );
+            if (nextMissing.length === 0) {
+              const nextValid = relocateRequest.validPaths;
+              const targetProjectId = relocateRequest.projectId;
+              const targetFocus = relocateRequest.focusFile;
+              setRelocateRequest(null);
+              if (targetProjectId && nextValid.length > 0) {
+                loadDirectories(nextValid, recursive, targetProjectId, targetFocus);
+              }
+            } else {
+              setRelocateRequest({
+                ...relocateRequest,
+                missingPaths: nextMissing,
+              });
+            }
+          }}
+          onOpenRemainingValid={(validPaths, projectId) => {
+            const targetFocus = relocateRequest.focusFile;
+            setRelocateRequest(null);
+            loadDirectories(validPaths, recursive, projectId, targetFocus);
+          }}
         />
       )}
 
