@@ -147,9 +147,13 @@ export function buildGridDisplayEntries(
   burstStackingOn: boolean,
   expandedBursts: Record<string, boolean>,
   byItemId: Map<string, { group: BurstGroup; index: number }>,
-  sharpnessMap: Record<string, SharpnessScore>
+  sharpnessMap: Record<string, SharpnessScore>,
+  onlyShowBursts = false,
 ): GridDisplayEntry[] {
   if (!burstStackingOn || byItemId.size === 0) {
+    if (burstStackingOn && onlyShowBursts) {
+      return [];
+    }
     return filteredItems.map((item) => {
       const hit = byItemId.get(item.id);
       const bestId = hit
@@ -174,6 +178,7 @@ export function buildGridDisplayEntries(
   for (const item of filteredItems) {
     const hit = byItemId.get(item.id);
     if (!hit) {
+      if (onlyShowBursts) continue;
       out.push({
         item,
         burstId: null,
@@ -187,6 +192,7 @@ export function buildGridDisplayEntries(
     }
     const visibleMembers = hit.group.items.filter((m) => filteredSet.has(m.id));
     if (visibleMembers.length < 2) {
+      if (onlyShowBursts) continue;
       out.push({
         item,
         burstId: null,
