@@ -37,7 +37,10 @@ export interface CacheStats {
 
 export interface MediaItem {
   id: string;
+  source_key?: string;
+  pair_key?: string | null;
   root_dir: string;
+  canonical_root?: string | null;
   dir_path: string;
   base_name: string;
   media_type: "image" | "video";

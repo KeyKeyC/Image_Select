@@ -19,6 +19,17 @@ jobs:
           node-version: "20"
           cache: "npm"
 
+      - name: Verify release version
+        id: app_version
+        run: |
+          npm run version:check
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Expected tag v$version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust & Darwin targets
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,7 +40,7 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: src-tauri
-        run: cargo test --release
+        run: cargo test --release --locked -- --test-threads=1
 
       - name: Build Universal macOS .app and .dmg (path-sanitized)
         env:
@@ -39,7 +50,7 @@ jobs:
       - name: Upload macOS DMG & App artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ImageSelect-macOS-Universal
+          name: ImageSelect_v${{ steps.app_version.outputs.version }}_macOS_Universal
           path: |
             src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
             src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app

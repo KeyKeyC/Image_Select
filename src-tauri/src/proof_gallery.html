@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="{{theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>{{title}} · IS-{{code}}</title>
+<style>
+:root{color-scheme:light;--page:#f6f5f1;--text:#242720;--muted:#686b62;--rule:#d9d9d1;--card:#eae9e3;--ink:#fff;--accent:#925311;--selected:#f6e3c4}
+:root[data-theme=dark]{color-scheme:dark;--page:#191a19;--text:#f5f2e9;--muted:#b2b3a9;--rule:#383a36;--card:#242623;--ink:#1d201d;--accent:#efbd77;--selected:#503c25}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--text);font:15px/1.6 system-ui,"Microsoft Yahei",sans-serif}
+body:has(dialog[open]){overflow:hidden}
+header,main,footer,.actions{width:min(94%,1600px);margin:auto}
+header{padding:38px 0 20px}
+header small,.code{font:600 12px/1.6 ui-monospace,Consolas,monospace;letter-spacing:.12em;color:var(--accent)}
+h1{font:500 clamp(28px,4vw,54px)/1.3 Georgia,"Songti SC",serif;letter-spacing:-.01em;margin:9px 0;overflow-wrap:anywhere}
+p{margin:4px 0;color:var(--muted);font-size:14px}
+nav{position:sticky;top:0;z-index:1;background:var(--page);border-block:1px solid var(--rule)}
+.actions,.tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.actions{padding:12px 0}
+button,a{font:inherit;font-size:14px;color:inherit;background:var(--card);padding:8px 16px;border-radius:10px;border:0;cursor:pointer;text-decoration:none;touch-action:manipulation}
+button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button:hover,a:hover{filter:brightness(1.08)}
+button:disabled{opacity:.42;cursor:default}
+strong,#number{font-variant-numeric:tabular-nums}
+#count{min-width:100px;margin-right:auto}
+.primary{background:var(--text);color:var(--ink);font-weight:600}
+button[aria-pressed=true]{color:var(--accent);background:var(--selected)}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(275px,100%),1fr));gap:24px 16px;padding:22px 0}
+article{min-width:0;break-inside:avoid}
+.photo{display:block;width:100%;padding:0;overflow:hidden;border-radius:9px;aspect-ratio:4/3;cursor:zoom-in}
+.photo img{display:block;width:100%;height:100%;object-fit:contain}
+.pick{display:flex;border-radius:8px;align-items:center;width:100%;gap:12px;padding:9px 12px;background:none;margin-top:4px}
+.pick span{flex:1;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;text-align:left;font-size:13px}
+.pick b{font:600 15px/1.4 ui-monospace,Consolas,monospace}
+.pick i{font:normal 23px/1 sans-serif}
+.pick i:before{content:"♡"}
+.pick[aria-pressed=true] i:before{content:"♥"}
+#notice{color:var(--accent);font-weight:600}
+#notice:empty{display:none}
+footer{padding:0 0 36px;border-top:1px solid var(--rule);padding-top:16px}
+dialog{color:var(--text);background:var(--page);border:1px solid var(--rule);border-radius:18px;padding:24px;max-width:min(92vw,580px);width:100%}
+dialog::backdrop{background:#080808dc}
+#viewer{padding:8px;max-width:96vw;width:max-content;background:#121311;color:#fff;border-color:#343534;--text:#fff;--ink:#121311;--card:#31332f;--accent:#efbd77;--selected:#503c25}
+#viewer img{display:block;width:min(90vw,1300px);height:72vh;height:72dvh;object-fit:contain}
+#viewer .tools{justify-content:center;padding:10px 2px 2px}
+#viewer button{font-size:16px}
+h2{font-size:21px;margin:0 0 8px}
+textarea{resize:vertical;width:100%;color:inherit;border:1px solid var(--rule);padding:12px;border-radius:8px;font:15px/1.6 monospace;background:var(--card);margin:12px 0}
+@media(max-width:620px){header{padding:20px 0 12px}main{grid-template-columns:1fr 1fr;gap:14px 8px}button,a,#viewer button{padding:9px 10px;font-size:13px}.actions,.tools{gap:5px}.pick{padding:9px 6px;gap:5px}.pick b{font-size:13px}.actions{padding:9px 0}#count{min-width:0;font-size:13px}#viewer img{height:65dvh}}
+@media print{nav,dialog,header p,footer,.pick i{display:none}body{background:white;color:#111}main{grid-template-columns:repeat(3,1fr);gap:10px}header{padding:0}h1{font-size:22px}.photo{height:4.4cm}.pick{padding:2px}}
+</style>
+</head>
+<body data-code="{{code}}" data-quota="{{quota}}">
+<header>
+  <small>PHOTO PROOFS　 /　 IS-{{code}}</small>
+  <h1>{{title}}</h1>
+  <p>点照片看大图，点编号或爱心选片。选好后请把回单发给摄影师。</p>
+  <noscript>请用支持 JavaScript 的浏览器打开本地文件。也可以直接回复册号及照片编号。</noscript>
+</header>
+<nav>
+  <div class="actions">
+    <strong id="count" aria-live="polite"></strong>
+    <button id="filter" aria-pressed="false">只看已选</button>
+    <button id="send" class="primary" disabled>生成回单</button>
+    <div id="notice" role="status"></div>
+  </div>
+</nav>
+<main>
+<!--FRAMES-->
+</main>
+<footer>
+  <div class="code">IS-{{code}}</div>
+  <p id="storage">本页离线运行。关闭前请保存回单，选择不会自动发送。</p>
+</footer>
+<dialog id="viewer" aria-label="大图选片">
+  <img id="frame" alt="">
+  <div class="tools">
+    <button id="prev" aria-label="上一张">←</button>
+    <span id="number"></span>
+    <button id="next" aria-label="下一张">→</button>
+    <button id="toggle" aria-pressed="false" autofocus>选中</button>
+    <button id="close">关闭</button>
+  </div>
+  <div id="warning" role="status" style="text-align:center;color:#efbd77"></div>
+</dialog>
+<dialog id="receipt" aria-labelledby="subject">
+  <h2 id="subject">选片回单</h2>
+  <p>复制下方内容或保存为文本，连同册号一起发给摄影师。</p>
+  <textarea id="result" aria-label="回单内容" rows="5" readonly></textarea>
+  <div class="tools">
+    <button id="copy" class="primary">复制回单</button>
+    <a id="save">保存 TXT</a>
+    <button id="done">返回</button>
+  </div>
+  <p role="status" id="hint"></p>
+</dialog>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const cards = Array.from(document.querySelectorAll("article"));
+const viewer = byId("viewer"), receipt = byId("receipt");
+const code = "IS-" + document.body.dataset.code;
+const quota = Number(document.body.dataset.quota);
+const savedKey = "image-select-picks/" + code;
+let current = 0, filtered = false;
+const selected = new Set();
+try {
+  const restored = JSON.parse(localStorage.getItem(savedKey) || "[]");
+  if (Array.isArray(restored)) for (const n of restored) {
+    if (Number.isInteger(n) && n >= 0 && n < cards.length && (!quota || selected.size < quota)) selected.add(n);
+  }
+} catch {}
+function show(index) {
+  current = index;
+  const card = cards[index];
+  byId("frame").src = card.querySelector("img").src;
+  byId("number").textContent = String(index + 1).padStart(4,"0");
+  byId("warning").textContent = "";
+  const pressed = selected.has(index);
+  byId("toggle").setAttribute("aria-pressed", String(pressed));
+  byId("toggle").textContent = pressed ? "♥ 已选" : "♡ 选中";
+  const alone = filtered ? selected.size <= 1 : cards.length <= 1;
+  byId("prev").disabled = byId("next").disabled = alone;
+  if (!viewer.open) viewer.showModal();
+}
+function step(change) {
+  let n = current;
+  for (let i = 0; i < cards.length; i++) {
+    n = (n + change + cards.length) % cards.length;
+    if (!cards[n].hidden) return show(n);
+  }
+}
+function refresh() {
+  if (!selected.size) filtered = false;
+  cards.forEach((card, i) => {
+    card.hidden = filtered && !selected.has(i);
+    card.querySelector(".pick").setAttribute("aria-pressed", String(selected.has(i)));
+  });
+  byId("count").textContent = "已选 " + selected.size + (quota ? " / 限 " + quota : " / " + cards.length) + " 张";
+  byId("filter").setAttribute("aria-pressed", String(filtered));
+  byId("filter").textContent = filtered ? "查看全部" : "只看已选";
+  byId("send").disabled = byId("filter").disabled = selected.size === 0;
+}
+function pick(i) {
+  byId("notice").textContent = byId("warning").textContent = "";
+  if (selected.has(i)) selected.delete(i);
+  else if (quota && selected.size >= quota) {
+    byId(viewer.open ? "warning" : "notice").textContent = "最多选 " + quota + " 张，请先取消一张。";
+    return;
+  } else selected.add(i);
+  try { localStorage.setItem(savedKey, JSON.stringify([...selected])); }
+  catch { byId("storage").textContent = "浏览器没有保存选择。关闭前请先生成并保存回单。"; }
+  const wasFiltered = filtered;
+  refresh();
+  if (viewer.open) {
+    if (wasFiltered && !filtered) viewer.close();
+    else if (cards[i].hidden) step(1);
+    else show(i);
+  }
+}
+cards.forEach((card,i) => {
+  card.querySelector(".photo").onclick = () => show(i);
+  card.querySelector(".pick").onclick = () => pick(i);
+});
+byId("filter").onclick = () => { filtered = !filtered; refresh(); };
+byId("prev").onclick = () => step(-1);
+byId("next").onclick = () => step(1);
+byId("toggle").onclick = () => pick(current);
+byId("close").onclick = () => viewer.close();
+viewer.onclose = () => byId("frame").removeAttribute("src");
+viewer.onkeydown = event => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (["ArrowLeft","ArrowRight"," "].includes(event.key)) {
+    event.preventDefault();
+    if (event.key === " ") { if (!event.repeat) pick(current); }
+    else step(event.key === "ArrowLeft" ? -1 : 1);
+  }
+};
+byId("send").onclick = () => {
+  const list = Array.from(selected).sort((a,b) => a-b).map(n => String(n+1).padStart(4,"0"));
+  const value = code + "\n" + list.join(", ");
+  byId("subject").textContent = "选片回单 · " + list.length + " 张";
+  byId("result").value = value;
+  byId("hint").textContent = "";
+  byId("save").download = code + ".txt";
+  byId("save").href = "data:text/plain;charset=utf-8," + encodeURIComponent(value);
+  receipt.showModal();
+};
+byId("copy").onclick = async () => {
+  const result = byId("result");
+  try {
+    await navigator.clipboard.writeText(result.value);
+    byId("hint").textContent = "回单已复制";
+  } catch {
+    result.focus();
+    result.select();
+    byId("hint").textContent = "回单已选中，请长按或按 Ctrl/Cmd+C 复制。";
+  }
+};
+byId("done").onclick = () => receipt.close();
+refresh();
+</script>
+</body>
+</html>

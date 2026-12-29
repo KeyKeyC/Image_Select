@@ -1,0 +1,56 @@
+.duel-tools, .duel-actions, .duel-hint, .duel-choices {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  gap: 1rem;
+  padding: .5rem 1.25rem;
+  font-size: 13px;
+}
+.duel-tools, .duel-hint { flex-wrap: wrap; row-gap: .25rem; }
+.duel-hint { font-size: 12.5px; color: var(--cds-text-muted); }
+.duel-hint input { width: clamp(8rem, 20vw, 18rem); accent-color: var(--cds-fill-accent); }
+.duel-choices, .duel-actions { justify-content: space-between; border-top: 1px solid var(--cds-border); padding-block: .875rem; }
+.duel-actions { gap: .625rem; }
+.duel-choices > div { display: flex; gap: .75rem; flex: 1; min-width: 0; align-items: center; }
+.duel-stage {
+  display: flex;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: black;
+  color: white;
+  isolation: isolate;
+  cursor: grab;
+  touch-action: none;
+  overflow: hidden;
+  user-select: none;
+}
+.duel-stage:active { cursor: grabbing; }
+.duel-layer { position: absolute; inset: 0; overflow: hidden; background: #000; }
+.duel-stage[data-split="true"] .duel-layer { position: relative; flex: 1; }
+.duel-stage[data-split="true"]::after {
+  content: ""; position: absolute; inset: 0 auto 0 50%; width: 1px; background: #ffffff52;
+}
+.duel-plane {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.duel-plane img { flex: none; max-width: none; max-height: none; object-fit: contain; pointer-events: none; }
+.duel-divider {
+  position: absolute; inset-block: 0; width: 2px; transform: translateX(-50%);
+  box-shadow: 0 0 3px #0006; background: white; cursor: ew-resize;
+}
+.duel-divider svg {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  color: #1c1c1c; background: white; width: 34px; height: 34px; padding: 6px; border-radius: 50%;
+  box-shadow: 0 1px 8px #0006;
+}
+@media (max-height: 700px) {
+  .duel-actions, .duel-choices { padding-block: .5rem; }
+  .duel-hint { padding-block: .375rem; }
+}

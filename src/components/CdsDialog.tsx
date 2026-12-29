@@ -1,13 +1,14 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { CdsButton } from "./CdsButton";
 
-export type CdsDialogSize = "sm" | "md" | "lg";
+export type CdsDialogSize = "sm" | "md" | "lg" | "stage";
 
 const DIALOG_MAX_W: Record<CdsDialogSize, string> = {
   sm: "max-w-[500px]",
   md: "max-w-[600px]",
   lg: "max-w-[780px]",
+  stage: "h-[calc(100vh-32px)]",
 };
 
 interface CdsDialogProps {
@@ -41,30 +42,71 @@ export function CdsDialog({
   tone = "default",
   bodyClassName = "",
 }: CdsDialogProps) {
+  const backdropMouseDownRef = useRef<boolean>(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previous = document.activeElement;
+    if (!dialog.contains(previous)) dialog.focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !preventClose) {
+      const dialog = dialogRef.current;
+      if (!dialog || e.isComposing || e.defaultPrevented) return;
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== dialog) return;
+      if (e.key === "Tab") {
+        const stops = Array.from(dialog.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, a[href], [tabindex]'
+        )).filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length > 0);
+        const current = stops.indexOf(document.activeElement as HTMLElement);
+        const next = e.shiftKey ? current - 1 : current + 1;
+        e.preventDefault();
+        e.stopPropagation();
+        (stops[next] ?? stops[e.shiftKey ? stops.length - 1 : 0] ?? dialog).focus();
+        return;
+      }
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!preventClose) {
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [preventClose, onClose]);
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={() => {
-        if (!preventClose) onClose();
+      onMouseDownCapture={(e) => {
+        backdropMouseDownRef.current =
+          e.button === 0 && e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = backdropMouseDownRef.current;
+        backdropMouseDownRef.current = false;
+        if (!preventClose && startedOnBackdrop && e.target === e.currentTarget) {
+          onClose();
+        }
       }}
     >
       <div
         data-cds="Dialog"
         onClick={(e) => e.stopPropagation()}
-        className={`cds-dialog-surface cds-dialog-enter bg-surface-2 relative w-full ${DIALOG_MAX_W[size]} max-h-[88vh] rounded-2xl flex flex-col overflow-hidden ${
+        className={`cds-dialog-surface cds-dialog-enter bg-surface-2 relative w-full ${DIALOG_MAX_W[size]} ${size === "stage" ? "" : "max-h-[88vh]"} rounded-2xl flex flex-col overflow-hidden ${
           tone === "danger" ? "ring-1 ring-rose-500/30" : ""
         }`}
       >

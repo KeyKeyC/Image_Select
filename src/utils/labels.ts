@@ -21,6 +21,12 @@ export function getColorLabelMeta(color?: string | null): ColorLabelMeta | null 
   return COLOR_LABELS.find((c) => c.id === low) ?? null;
 }
 
+export function colorShortcut(key: string, targets: { color_label: ColorLabel }[]): ColorLabel | null {
+  if (targets.length === 0 || !/^F[1-5]$/.test(key)) return null;
+  const color = COLOR_LABELS[Number(key.slice(1)) - 1].id;
+  return targets.every(item => item.color_label === color) ? "" : color;
+}
+
 export const EXPOSURE_BOOST_FILTER: Record<ExposureBoost, string | undefined> = {
   0: undefined,
   1: "brightness(1.48)",

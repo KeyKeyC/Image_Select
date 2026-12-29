@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  AlertTriangle,
   CheckCircle2,
   FolderOpen,
   HardDrive,
@@ -17,6 +18,7 @@ import type {
   IngestResult,
   IngestScanSummary,
 } from "../types";
+import { canOpenAfterIngest } from "../utils/reviewSaves";
 import { CdsButton } from "./CdsButton";
 import { CdsDialog } from "./CdsDialog";
 
@@ -43,6 +45,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function normPath(p: string): string {
+  return p.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
 function getTodayYmd(): string {
   const d = new Date();
   const y = d.getFullYear();
@@ -63,6 +69,8 @@ export function IngestModal({
   const [sourceDir, setSourceDir] = useState("");
   const [scanSummary, setScanSummary] = useState<IngestScanSummary | null>(null);
   const [scanningSource, setScanningSource] = useState(false);
+  const [scanError, setScanError] = useState("");
+  const [scanAttempt, setScanAttempt] = useState(0);
 
   const [projectName, setProjectName] = useState("");
   const [targetDir, setTargetDir] = useState(prefs.target_dir || "");
@@ -109,12 +117,14 @@ export function IngestModal({
     });
   };
 
-  const refreshDrives = async () => {
+  const refreshDrives = async (sourceDirOverride?: string) => {
     setLoadingDrives(true);
+    const currentSource =
+      typeof sourceDirOverride === "string" ? sourceDirOverride : sourceDir;
     try {
       const list = await invoke<CardDriveInfo[]>("list_card_drives");
       setDrives(list);
-      if (list.length > 0 && !sourceDir) {
+      if (list.length > 0 && !currentSource) {
         const preferred = list.find((d) => d.has_dcim) || list[0];
         setSourceDir(preferred.path);
       }
@@ -130,28 +140,21 @@ export function IngestModal({
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !ingesting) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [ingesting, onClose]);
-
-  useEffect(() => {
+    setScanError("");
     if (!sourceDir) {
       setScanSummary(null);
+      setScanningSource(false);
       return;
     }
     let cancelled = false;
+    setScanSummary(null);
     setScanningSource(true);
     invoke<IngestScanSummary>("scan_ingest_source", { sourceDir })
       .then((s) => {
         if (!cancelled) setScanSummary(s);
       })
-      .catch(() => {
-        if (!cancelled) setScanSummary(null);
+      .catch((err) => {
+        if (!cancelled) setScanError(String(err));
       })
       .finally(() => {
         if (!cancelled) setScanningSource(false);
@@ -159,16 +162,24 @@ export function IngestModal({
     return () => {
       cancelled = true;
     };
-  }, [sourceDir]);
+  }, [sourceDir, scanAttempt]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     listen<IngestProgress>("ingest-progress", (e) => {
-      setProgress(e.payload);
+      if (!disposed) {
+        setProgress(e.payload);
+      }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -178,9 +189,15 @@ export function IngestModal({
     if (picked) onPick(picked);
   };
 
+  const ingestTaskRef = useRef<{ taskId: string; cancelled: boolean } | null>(null);
+  const ingestTaskSeqRef = useRef<number>(0);
+
   const handleStartIngest = async () => {
-    if (!sourceDir || !targetDir) return;
+    if (!sourceDir || !targetDir || scanningSource || !scanSummary?.total_files) return;
     savePrefsSnapshot();
+    const taskId = `ingest-${++ingestTaskSeqRef.current}-${Date.now()}`;
+    const task = { taskId, cancelled: false };
+    ingestTaskRef.current = task;
     setIngesting(true);
     setProgress(null);
     setResult(null);
@@ -203,14 +220,10 @@ export function IngestModal({
           rights: rights.trim(),
           headline: headline.trim(),
         },
+        taskId,
       });
       setResult(res);
-      if (
-        !res.cancelled &&
-        openAfterIngest &&
-        res.primary_dest_dir &&
-        res.copied_files + res.skipped_files > 0
-      ) {
+      if (openAfterIngest && canOpenAfterIngest(res)) {
         onOpenFolderAfterIngest(res.primary_dest_dir, projectName.trim());
         onClose();
       }
@@ -227,12 +240,18 @@ export function IngestModal({
         errors: [String(err)],
       });
     } finally {
+      if (ingestTaskRef.current?.taskId === taskId) {
+        ingestTaskRef.current = null;
+      }
       setIngesting(false);
     }
   };
 
   const handleCancel = () => {
-    invoke("cancel_card_ingest").catch(() => {});
+    const cur = ingestTaskRef.current;
+    if (!cur) return;
+    cur.cancelled = true;
+    invoke("cancel_card_ingest", { taskId: cur.taskId }).catch(() => {});
   };
 
   const handleEject = async () => {
@@ -242,7 +261,7 @@ export function IngestModal({
       await invoke("eject_card_drive", { path: sourceDir });
       onShowToast("存储卡已安全弹出，可放心拔出");
       setSourceDir("");
-      refreshDrives();
+      await refreshDrives("");
     } catch (err) {
       onShowToast(String(err));
     } finally {
@@ -257,7 +276,8 @@ export function IngestModal({
       ? Math.round((progress.current / progress.total) * 100)
       : 0;
 
-  const isSelectedDriveRoot = drives.some((d) => d.path === sourceDir);
+  const isSelectedDriveRoot =
+    Boolean(sourceDir) && drives.some((d) => normPath(d.path) === normPath(sourceDir));
 
   return (
     <CdsDialog
@@ -292,7 +312,8 @@ export function IngestModal({
                   disabled={
                     !sourceDir ||
                     !targetDir ||
-                    (scanSummary !== null && scanSummary.total_files === 0) ||
+                    scanningSource ||
+                    !scanSummary?.total_files ||
                     (enableBackup && !backupDir)
                   }
                   onClick={handleStartIngest}
@@ -317,7 +338,7 @@ export function IngestModal({
               variant="secondary"
               size="xs"
               disabled={ingesting || loadingDrives}
-              onClick={refreshDrives}
+              onClick={() => refreshDrives()}
               icon={
                 <RefreshCw className={`w-3.5 h-3.5 ${loadingDrives ? "animate-spin" : ""}`} />
               }
@@ -341,7 +362,8 @@ export function IngestModal({
         {drives.length > 0 ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {drives.map((d) => {
-              const selected = sourceDir === d.path;
+              const selected =
+                Boolean(sourceDir) && normPath(sourceDir) === normPath(d.path);
               const usedPct =
                 d.total_bytes > 0
                   ? Math.round(((d.total_bytes - d.free_bytes) / d.total_bytes) * 100)
@@ -420,6 +442,14 @@ export function IngestModal({
                 ? `${scanSummary.images} JPG · ${scanSummary.raws} RAW · ${scanSummary.videos} 视频 (${formatBytes(scanSummary.total_bytes)})`
                 : "无法读取"}
             </span>
+          </div>
+        )}
+        {sourceDir && scanError && (
+          <div role="alert" className="flex items-center justify-between gap-3 text-[13px]">
+            <span className="break-all text-[var(--cds-text-secondary)]">{scanError}</span>
+            <CdsButton variant="secondary" size="sm" onClick={() => setScanAttempt(n => n + 1)}>
+              重新扫描
+            </CdsButton>
           </div>
         )}
       </div>
@@ -582,7 +612,7 @@ export function IngestModal({
               }}
               className="accent-[var(--cds-fill-accent)]"
             />
-            增量续传（跳过同大小已拷文件）
+            增量续传（逐字节比对，跳过内容相同的文件）
           </label>
 
           <label className="flex items-center gap-2 text-[var(--cds-text-secondary)] cursor-pointer">
@@ -699,8 +729,10 @@ export function IngestModal({
           }`}
         >
           <div className="flex items-center gap-1.5 font-medium text-[var(--cds-text-primary)]">
-            <CheckCircle2 className="w-4 h-4 text-[var(--cds-status-keep)] shrink-0" />
-            {result.cancelled ? "拷卡已中断（已写入完整文件已保留）" : "拷卡完成"}：
+            {result.errors.length || result.cancelled
+              ? <AlertTriangle className="w-4 h-4 text-[var(--cds-status-reject)] shrink-0" />
+              : <CheckCircle2 className="w-4 h-4 text-[var(--cds-status-keep)] shrink-0" />}
+            {result.cancelled ? "拷卡已中断" : result.errors.length ? "拷卡出现错误，请核对原卡和备份" : "拷卡完成"}：
             新拷入 {result.copied_files} 个（{formatBytes(result.copied_bytes)}）
             {result.skipped_files > 0 && ` · 跳过重复 ${result.skipped_files} 个`}
             {result.verified_files > 0 && ` · 校验通过 ${result.verified_files} 个`}
@@ -714,7 +746,7 @@ export function IngestModal({
           )}
           {result.errors.length > 0 && (
             <div className="text-[12.5px] text-[var(--cds-status-reject)] max-h-20 overflow-y-auto">
-              错误 ({result.errors.length})：{result.errors.slice(0, 3).join("；")}
+              错误 ({result.errors.length})：{result.errors.join("；")}
             </div>
           )}
           <div className="flex flex-wrap gap-2 pt-1">

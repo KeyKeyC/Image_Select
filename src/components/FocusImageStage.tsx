@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Crosshair, Focus, Search, SunMedium, Zap } from "lucide-react";
 import type { ExposureBoost, FocusOverlayData, MediaDetails } from "../types";
@@ -38,47 +38,119 @@ const peakingInflight = new Map<string, Promise<PeakingMap>>();
 const clippingCache = new Map<string, ClippingMap>();
 const clippingInflight = new Map<string, Promise<ClippingMap>>();
 const cropCache = new Map<string, string>();
+const cropInflight = new Map<string, Promise<string>>();
 const focusCache = new Map<string, FocusOverlayData | null>();
+const pendingRevokeUrls = new Set<string>();
+let focusOverlayEpoch = 0;
+let lastIssuedCropUrl: string | null = null;
+
+function isBlobUrlActive(url: string): boolean {
+  if (url === lastIssuedCropUrl) return true;
+  if (typeof document !== "undefined") {
+    const imgs = document.querySelectorAll("img");
+    for (let i = 0; i < imgs.length; i++) {
+      if (imgs[i].src === url || imgs[i].currentSrc === url) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function safeRevokeBlobUrl(url: string): void {
+  if (isBlobUrlActive(url)) {
+    pendingRevokeUrls.add(url);
+  } else {
+    pendingRevokeUrls.delete(url);
+    URL.revokeObjectURL(url);
+  }
+}
+
+function flushPendingRevokes(): void {
+  for (const url of Array.from(pendingRevokeUrls)) {
+    if (!isBlobUrlActive(url)) {
+      pendingRevokeUrls.delete(url);
+      URL.revokeObjectURL(url);
+    }
+  }
+}
 
 export function clearFocusOverlayCaches(): void {
+  focusOverlayEpoch += 1;
+  lastIssuedCropUrl = null;
   peakingCache.clear();
   peakingInflight.clear();
   clippingCache.clear();
   clippingInflight.clear();
+  cropInflight.clear();
   for (const url of cropCache.values()) {
-    URL.revokeObjectURL(url);
+    safeRevokeBlobUrl(url);
   }
   cropCache.clear();
   focusCache.clear();
+  flushPendingRevokes();
 }
 
 export function getOrFetchFocusCropUrl(
   jpgPath: string | null,
   rawPath: string | null
 ): Promise<string> {
+  flushPendingRevokes();
   const key = `${jpgPath || ""}|${rawPath || ""}`;
   const cached = cropCache.get(key);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    cropCache.delete(key);
+    cropCache.set(key, cached);
+    lastIssuedCropUrl = cached;
+    return Promise.resolve(cached);
+  }
 
-  return invoke<ArrayBuffer>("get_focus_crop_preview", {
+  const pending = cropInflight.get(key);
+  if (pending) return pending;
+
+  const epoch = focusOverlayEpoch;
+  const p = invoke<ArrayBuffer>("get_focus_crop_preview", {
     jpgPath,
     rawPath,
     normX: null,
     normY: null,
     cropSize: 280,
-  }).then((buf) => {
-    const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
-    if (cropCache.size >= 24) {
-      const fk = cropCache.keys().next().value;
-      if (fk !== undefined) {
-        const old = cropCache.get(fk);
-        if (old) URL.revokeObjectURL(old);
-        cropCache.delete(fk);
+  })
+    .then((buf) => {
+      if (cropInflight.get(key) === p) {
+        cropInflight.delete(key);
       }
-    }
-    cropCache.set(key, url);
-    return url;
-  });
+      const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+      lastIssuedCropUrl = url;
+      if (epoch === focusOverlayEpoch) {
+        if (cropCache.has(key)) {
+          const prev = cropCache.get(key);
+          cropCache.delete(key);
+          if (prev) safeRevokeBlobUrl(prev);
+        }
+        while (cropCache.size >= 24) {
+          const fk = cropCache.keys().next().value;
+          if (fk === undefined) break;
+          const old = cropCache.get(fk);
+          cropCache.delete(fk);
+          if (old) safeRevokeBlobUrl(old);
+        }
+        cropCache.set(key, url);
+      } else {
+        pendingRevokeUrls.add(url);
+      }
+      flushPendingRevokes();
+      return url;
+    })
+    .catch((err) => {
+      if (cropInflight.get(key) === p) {
+        cropInflight.delete(key);
+      }
+      throw err;
+    });
+
+  cropInflight.set(key, p);
+  return p;
 }
 
 function getOrFetchPeaking(
@@ -87,11 +159,16 @@ function getOrFetchPeaking(
 ): Promise<PeakingMap> {
   const key = `${jpgPath || ""}|${rawPath || ""}`;
   const cached = peakingCache.get(key);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    peakingCache.delete(key);
+    peakingCache.set(key, cached);
+    return Promise.resolve(cached);
+  }
 
   const pending = peakingInflight.get(key);
   if (pending) return pending;
 
+  const epoch = focusOverlayEpoch;
   const p = invoke<ArrayBuffer>("get_focus_peaking_map", {
     jpgPath,
     rawPath,
@@ -105,16 +182,24 @@ function getOrFetchPeaking(
       const h = view.getUint32(4, true);
       const energy = new Uint8Array(buf, 8);
       const map: PeakingMap = { w, h, energy };
-      if (peakingCache.size >= 16) {
-        const firstKey = peakingCache.keys().next().value;
-        if (firstKey !== undefined) peakingCache.delete(firstKey);
+      if (epoch === focusOverlayEpoch) {
+        if (peakingCache.has(key)) {
+          peakingCache.delete(key);
+        } else if (peakingCache.size >= 16) {
+          const firstKey = peakingCache.keys().next().value;
+          if (firstKey !== undefined) peakingCache.delete(firstKey);
+        }
+        peakingCache.set(key, map);
       }
-      peakingCache.set(key, map);
-      peakingInflight.delete(key);
+      if (peakingInflight.get(key) === p) {
+        peakingInflight.delete(key);
+      }
       return map;
     })
     .catch((err) => {
-      peakingInflight.delete(key);
+      if (peakingInflight.get(key) === p) {
+        peakingInflight.delete(key);
+      }
       throw err;
     });
 
@@ -128,11 +213,16 @@ function getOrFetchClipping(
 ): Promise<ClippingMap> {
   const key = `${jpgPath || ""}|${rawPath || ""}`;
   const cached = clippingCache.get(key);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    clippingCache.delete(key);
+    clippingCache.set(key, cached);
+    return Promise.resolve(cached);
+  }
 
   const pending = clippingInflight.get(key);
   if (pending) return pending;
 
+  const epoch = focusOverlayEpoch;
   const p = invoke<ArrayBuffer>("get_exposure_clipping_map", {
     jpgPath,
     rawPath,
@@ -146,21 +236,49 @@ function getOrFetchClipping(
       const h = view.getUint32(4, true);
       const flags = new Uint8Array(buf, 8);
       const map: ClippingMap = { w, h, flags };
-      if (clippingCache.size >= 16) {
-        const firstKey = clippingCache.keys().next().value;
-        if (firstKey !== undefined) clippingCache.delete(firstKey);
+      if (epoch === focusOverlayEpoch) {
+        if (clippingCache.has(key)) {
+          clippingCache.delete(key);
+        } else if (clippingCache.size >= 16) {
+          const firstKey = clippingCache.keys().next().value;
+          if (firstKey !== undefined) clippingCache.delete(firstKey);
+        }
+        clippingCache.set(key, map);
       }
-      clippingCache.set(key, map);
-      clippingInflight.delete(key);
+      if (clippingInflight.get(key) === p) {
+        clippingInflight.delete(key);
+      }
       return map;
     })
     .catch((err) => {
-      clippingInflight.delete(key);
+      if (clippingInflight.get(key) === p) {
+        clippingInflight.delete(key);
+      }
       throw err;
     });
 
   clippingInflight.set(key, p);
   return p;
+}
+
+function splitImgSizeClasses(imgClassName: string): {
+  sizeClasses: string;
+  restClasses: string;
+} {
+  const tokens = imgClassName.trim().split(/\s+/).filter(Boolean);
+  const sizeTokens: string[] = [];
+  const restTokens: string[] = [];
+  for (const tok of tokens) {
+    if (/^(?:[a-z0-9-]+:)*max-[wh]-/.test(tok)) {
+      sizeTokens.push(tok);
+    } else {
+      restTokens.push(tok);
+    }
+  }
+  return {
+    sizeClasses: sizeTokens.length > 0 ? sizeTokens.join(" ") : "max-h-full max-w-full",
+    restClasses: restTokens.join(" "),
+  };
 }
 
 const SENSITIVITY_LABELS: Record<PeakingSensitivity, string> = {
@@ -458,6 +576,10 @@ export function FocusImageStage({
   const normRot = normalizeRotation(rotation);
   const isSideways = normRot === 90 || normRot === 270;
   const mediaTransform = buildCssTransform(normRot, flipH, flipV);
+  const { sizeClasses: sidewaysSizeClasses, restClasses: sidewaysImgClasses } = useMemo(
+    () => splitImgSizeClasses(imgClassName),
+    [imgClassName]
+  );
 
   const measureImageBox = useCallback(() => {
     const img = localImgRef.current;
@@ -485,10 +607,9 @@ export function FocusImageStage({
     return () => ro.disconnect();
   }, [measureImageBox, src]);
 
-  useEffect(() => {
-    const raf = window.requestAnimationFrame(() => measureImageBox());
-    return () => window.cancelAnimationFrame(raf);
-  }, [normRot, flipH, flipV, src, measureImageBox]);
+  useLayoutEffect(() => {
+    measureImageBox();
+  }, [normRot, flipH, flipV, src, imgClassName, measureImageBox]);
 
   // Fetch peaking energy map only when Focus Peaking is toggled ON
   useEffect(() => {
@@ -539,11 +660,14 @@ export function FocusImageStage({
     const cacheKey = `${jpgPath || ""}|${rawPath || ""}`;
     if (focusCache.has(cacheKey)) {
       const hit = focusCache.get(cacheKey) ?? null;
+      focusCache.delete(cacheKey);
+      focusCache.set(cacheKey, hit);
       setFetchedFocus(hit);
       onFocusMetaResolved?.(hit);
       return;
     }
     let cancelled = false;
+    const epoch = focusOverlayEpoch;
     invoke<MediaDetails>("get_media_details", {
       jpgPath,
       rawPath,
@@ -552,11 +676,15 @@ export function FocusImageStage({
       .then((d) => {
         if (cancelled) return;
         const fx = d.focus ?? null;
-        if (focusCache.size >= 64) {
-          const fk = focusCache.keys().next().value;
-          if (fk !== undefined) focusCache.delete(fk);
+        if (epoch === focusOverlayEpoch) {
+          if (focusCache.has(cacheKey)) {
+            focusCache.delete(cacheKey);
+          } else if (focusCache.size >= 64) {
+            const fk = focusCache.keys().next().value;
+            if (fk !== undefined) focusCache.delete(fk);
+          }
+          focusCache.set(cacheKey, fx);
         }
-        focusCache.set(cacheKey, fx);
         setFetchedFocus(fx);
         onFocusMetaResolved?.(fx);
       })
@@ -700,34 +828,39 @@ export function FocusImageStage({
       style={{
         transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
         transition: dragging ? "none" : "transform 160ms var(--cds-ease-swift)",
-        ...(isSideways ? { containerType: "size" } : undefined),
       }}
       className={wrapperClassName}
     >
       <div
-        className="relative w-full h-full flex items-center justify-center"
-        style={mediaTransform ? { transform: mediaTransform } : undefined}
+        className={`w-full h-full flex items-center justify-center ${
+          isSideways ? sidewaysSizeClasses : ""
+        }`}
+        style={isSideways ? { containerType: "size" } : undefined}
       >
-        <img
-          ref={setImgNode}
-          src={src}
-          alt={alt}
-          draggable={false}
-          style={{
-            ...(exposureFilter ? { filter: exposureFilter } : undefined),
-            ...(isSideways
-              ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
-              : undefined),
-          }}
-          onLoad={() => {
-            measureImageBox();
-            onLoad?.();
-          }}
-          onError={onError}
-          className={imgClassName}
-        />
+        <div
+          className="relative w-full h-full flex items-center justify-center"
+          style={mediaTransform ? { transform: mediaTransform } : undefined}
+        >
+          <img
+            ref={setImgNode}
+            src={src}
+            alt={alt}
+            draggable={false}
+            style={{
+              ...(exposureFilter ? { filter: exposureFilter } : undefined),
+              ...(isSideways
+                ? { maxWidth: "100cqh", maxHeight: "100cqw", width: "auto", height: "auto" }
+                : undefined),
+            }}
+            onLoad={() => {
+              measureImageBox();
+              onLoad?.();
+            }}
+            onError={onError}
+            className={isSideways ? sidewaysImgClasses : imgClassName}
+          />
 
-        {overlayRect && (showFocusPeaking || showAfBoxes || showExposureZebra) && (
+          {overlayRect && (showFocusPeaking || showAfBoxes || showExposureZebra) && (
           <div
             aria-hidden="true"
             style={{
@@ -807,6 +940,7 @@ export function FocusImageStage({
               )}
           </div>
         )}
+        </div>
       </div>
 
       {showLoupe && loupeState && scale <= 1.02 && (

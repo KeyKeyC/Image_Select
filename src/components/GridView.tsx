@@ -10,15 +10,18 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Columns2,
   Crown,
+  GitCompare,
   Layers,
   Loader2,
   Maximize2,
+  ScanSearch,
   Sparkles,
   Square,
   X,
@@ -46,8 +49,11 @@ interface GridViewProps {
   onChangeGroupBy: (g: GroupByKey) => void;
   onToggleBurstExpand: (burstId: string) => void;
   onCompareBurst: (members: MediaItem[]) => void;
+  onFindMatches: () => void;
+  onOpenProof: () => void;
+  onOpenDuel: () => void;
   onAnalyzeBurstSharpness: () => void;
-  analyzingSharpness: boolean;
+  sharpnessProgress: string;
   hasSharpnessScores: boolean;
   gridColsRef?: MutableRefObject<number>;
   selectedId: string | null;
@@ -197,8 +203,11 @@ export function GridView({
   onChangeGroupBy,
   onToggleBurstExpand,
   onCompareBurst,
+  onFindMatches,
+  onOpenProof,
+  onOpenDuel,
   onAnalyzeBurstSharpness,
-  analyzingSharpness,
+  sharpnessProgress,
   hasSharpnessScores,
   gridColsRef,
   selectedId,
@@ -220,6 +229,7 @@ export function GridView({
     width: 900,
     height: 600,
   });
+  const [hasMeasured, setHasMeasured] = useState<boolean>(false);
   const [scrollTop, setScrollTop] = useState<number>(0);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
@@ -259,37 +269,47 @@ export function GridView({
   const prevJumpRef = useRef<number>(jumpTrigger);
   const prevResetKeyRef = useRef<number | undefined>(scrollResetKey);
   const prevSelectedIdRef = useRef<string | null>(selectedId);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
   const didMountAlignRef = useRef<boolean>(false);
   const pendingInitialScrollRef = useRef<number | null>(null);
+  const needsDeferredInitialAlignRef = useRef<boolean>(false);
 
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
-    const w = el.clientWidth || 900;
-    const h = el.clientHeight || 600;
-    setViewport({ width: w, height: h });
+    const w = el.clientWidth;
+    const h = el.clientHeight;
+    if (w > 0 && h > 0) {
+      setViewport((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      setHasMeasured(true);
 
-    const curLayout = computeGridLayout(
-      w,
-      displayEntriesRef.current,
-      groupByRef.current,
-      sortDirRef.current,
-      collapsedGroupsRef.current,
-      cardMinWidthRef.current,
-    );
-    let initialTop = 0;
-    if (selectedId) {
-      const top = curLayout.cardTopByItemId.get(selectedId);
-      if (top !== undefined && top > 0) {
-        const rawCenter = top - Math.max(PAD_TOP, (h - curLayout.cardHeight) / 2);
-        const maxScroll = Math.max(0, curLayout.totalHeight - h);
-        initialTop = Math.max(0, Math.min(maxScroll, rawCenter));
+      const curLayout = computeGridLayout(
+        w,
+        displayEntriesRef.current,
+        groupByRef.current,
+        sortDirRef.current,
+        collapsedGroupsRef.current,
+        cardMinWidthRef.current,
+      );
+      let initialTop = 0;
+      if (selectedId) {
+        const top = curLayout.cardTopByItemId.get(selectedId);
+        if (top !== undefined && top > 0) {
+          const rawCenter = top - Math.max(PAD_TOP, (h - curLayout.cardHeight) / 2);
+          const maxScroll = Math.max(0, curLayout.totalHeight - h);
+          initialTop = Math.max(0, Math.min(maxScroll, rawCenter));
+        }
       }
+      pendingInitialScrollRef.current = initialTop;
+      needsDeferredInitialAlignRef.current = false;
+      el.scrollTop = initialTop;
+      setScrollTop(initialTop);
+    } else {
+      pendingInitialScrollRef.current = null;
+      needsDeferredInitialAlignRef.current = true;
     }
-    pendingInitialScrollRef.current = initialTop;
-    el.scrollTop = initialTop;
-    setScrollTop(initialTop);
     prevSelectedIdRef.current = selectedId;
     didMountAlignRef.current = true;
 
@@ -298,6 +318,7 @@ export function GridView({
       const nh = el.clientHeight;
       if (nw > 0 && nh > 0) {
         setViewport((prev) => (prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }));
+        setHasMeasured(true);
       }
     });
     ro.observe(el);
@@ -305,14 +326,62 @@ export function GridView({
   }, []);
 
   useLayoutEffect(() => {
-    if (pendingInitialScrollRef.current === null || !containerRef.current) return;
     const el = containerRef.current;
-    const maxScroll = Math.max(0, layout.totalHeight - viewport.height);
-    const clamped = Math.max(0, Math.min(maxScroll, pendingInitialScrollRef.current));
-    el.scrollTop = clamped;
-    setScrollTop(clamped);
-    pendingInitialScrollRef.current = null;
-  }, [layout.totalHeight, viewport.height]);
+    if (!el) return;
+    const measuredW = el.clientWidth;
+    const measuredH = el.clientHeight;
+
+    if (needsDeferredInitialAlignRef.current) {
+      if (
+        !hasMeasured ||
+        measuredW <= 0 ||
+        measuredH <= 0 ||
+        viewport.width !== measuredW ||
+        viewport.height !== measuredH
+      ) {
+        return;
+      }
+      let initialTop = 0;
+      const sid = selectedIdRef.current;
+      if (sid) {
+        const top = layout.cardTopByItemId.get(sid);
+        if (top !== undefined && top > 0) {
+          const rawCenter = top - Math.max(PAD_TOP, (viewport.height - layout.cardHeight) / 2);
+          const maxScroll = Math.max(0, layout.totalHeight - viewport.height);
+          initialTop = Math.max(0, Math.min(maxScroll, rawCenter));
+        }
+      }
+      el.scrollTop = initialTop;
+      setScrollTop((prev) => (prev === initialTop ? prev : initialTop));
+      needsDeferredInitialAlignRef.current = false;
+      return;
+    }
+
+    if (pendingInitialScrollRef.current !== null) {
+      if (
+        measuredW <= 0 ||
+        measuredH <= 0 ||
+        viewport.width !== measuredW ||
+        viewport.height !== measuredH
+      ) {
+        return;
+      }
+      const maxScroll = Math.max(0, layout.totalHeight - viewport.height);
+      const clamped = Math.max(0, Math.min(maxScroll, pendingInitialScrollRef.current));
+      el.scrollTop = clamped;
+      setScrollTop((prev) => (prev === clamped ? prev : clamped));
+      pendingInitialScrollRef.current = null;
+      return;
+    }
+
+    if (measuredW <= 0 || measuredH <= 0) return;
+    const maxScroll = Math.max(0, layout.totalHeight - measuredH);
+    if (el.scrollTop > maxScroll) {
+      el.scrollTop = maxScroll;
+    }
+    const clamped = Math.max(0, Math.min(maxScroll, el.scrollTop));
+    setScrollTop((prev) => (prev === clamped ? prev : clamped));
+  }, [layout.totalHeight, viewport.width, viewport.height, hasMeasured]);
 
   useEffect(() => {
     if (scrollResetKey === undefined || scrollResetKey === prevResetKeyRef.current) return;
@@ -320,6 +389,7 @@ export function GridView({
     const el = containerRef.current;
     if (!el) return;
     pendingInitialScrollRef.current = null;
+    needsDeferredInitialAlignRef.current = false;
     el.scrollTop = 0;
     setScrollTop(0);
   }, [scrollResetKey]);
@@ -420,6 +490,29 @@ export function GridView({
             >
               <Square className="w-3.5 h-3.5" /> 反选
             </button>
+            <button
+              type="button"
+              onClick={onFindMatches}
+              disabled={!displayEntries.length}
+              title="本地精确查重或以当前照片找相似图 (D)"
+              className="cds-press inline-flex items-center gap-1.5 px-3 h-7.5 rounded-lg bg-[var(--cds-fill-secondary)] hover:bg-[var(--cds-fill-secondary-hover)] text-[12.5px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer disabled:opacity-50"
+            >
+              <ScanSearch className="w-3.5 h-3.5" /> 查重与相似图
+            </button>
+            <button
+              type="button"
+              onClick={onOpenProof}
+              disabled={!displayEntries.length}
+              title="导出离线选片册、编号联系表或核对客户回单 (B)"
+              className="cds-press inline-flex items-center gap-1.5 px-3 h-7.5 rounded-lg bg-[var(--cds-fill-secondary)] hover:bg-[var(--cds-fill-secondary-hover)] text-[12.5px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer disabled:opacity-50"
+            >
+              <BookOpen className="w-3.5 h-3.5" /> 选片册与回单
+            </button>
+            <button type="button" onClick={onOpenDuel} disabled={selectedIds.length < 2}
+              title="多选照片后逐轮二选一，支持滑动、叠加与差异对比 (V)"
+              className="cds-press inline-flex items-center gap-1.5 px-3 h-7.5 rounded-lg bg-[var(--cds-fill-secondary)] hover:bg-[var(--cds-fill-secondary-hover)] text-[12.5px] text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] cursor-pointer disabled:opacity-50 disabled:cursor-default">
+              <GitCompare size={15} /> 逐轮优选
+            </button>
 
             {burstGroupCount > 0 && (
               <>
@@ -452,22 +545,21 @@ export function GridView({
                 )}
                 <button
                   type="button"
-                  disabled={analyzingSharpness}
                   onClick={onAnalyzeBurstSharpness}
-                  title="扫描连拍组对焦区域微反差，自动标出每组最清晰样张"
+                  title={sharpnessProgress ? "停止后保留已完成的评分" : "评测当前筛选中的连拍，整组完成后标出最清晰样张"}
                   className={`cds-press inline-flex items-center gap-1.5 px-3 h-7.5 rounded-lg text-[12.5px] cursor-pointer transition-colors disabled:opacity-50 ${
                     hasSharpnessScores
                       ? "bg-amber-500 text-stone-950 font-semibold shadow-xs"
                       : "bg-[var(--cds-fill-secondary)] hover:bg-[var(--cds-fill-secondary-hover)] text-[var(--cds-text-secondary)]"
                   }`}
                 >
-                  {analyzingSharpness ? (
+                  {sharpnessProgress ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" />
                   )}
-                  {analyzingSharpness
-                    ? "锐度评测中…"
+                  {sharpnessProgress
+                    ? `停止评测 · ${sharpnessProgress}`
                     : hasSharpnessScores
                     ? "已评最佳锐度"
                     : "锐度推荐"}

@@ -139,8 +139,15 @@ export function InspectorPanel({
   const isCompactWidth = width < 300;
   const isWideWidth = width >= 400;
   const [tagDraft, setTagDraft] = useState("");
-  const [details, setDetails] = useState<MediaDetails | null>(null);
+  const [detailsState, setDetailsState] = useState<{
+    key: string;
+    data: MediaDetails;
+  } | null>(null);
   const isBatch = selectedItems.length > 1;
+  const itemDetailsKey =
+    !isBatch && item
+      ? `${item.id}|${item.jpg_path ?? ""}|${item.raw_path ?? ""}|${item.video_path ?? ""}`
+      : null;
 
   const targetIds = useMemo(
     () =>
@@ -154,26 +161,32 @@ export function InspectorPanel({
 
   // Lazy load EXIF + Histogram for the focused single item
   useEffect(() => {
-    if (isBatch || !item) {
-      setDetails(null);
+    setDetailsState(null);
+    if (isBatch || !item || !itemDetailsKey) {
       return;
     }
     let cancelled = false;
+    const reqKey = itemDetailsKey;
     invoke<MediaDetails>("get_media_details", {
       jpgPath: item.jpg_path,
       rawPath: item.raw_path,
       videoPath: item.video_path,
     })
       .then((res) => {
-        if (!cancelled) setDetails(res);
+        if (!cancelled) setDetailsState({ key: reqKey, data: res });
       })
       .catch(() => {
-        if (!cancelled) setDetails(null);
+        if (!cancelled) setDetailsState(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [isBatch, item?.id, item?.jpg_path, item?.raw_path, item?.video_path]);
+  }, [isBatch, itemDetailsKey, item?.jpg_path, item?.raw_path, item?.video_path]);
+
+  const details =
+    detailsState && itemDetailsKey && detailsState.key === itemDetailsKey
+      ? detailsState.data
+      : null;
 
   const matchingSuggestions = useMemo(() => {
     const q = tagDraft.trim().toLowerCase();
@@ -272,14 +285,14 @@ export function InspectorPanel({
       <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-1">
         <span className="text-[13px] text-[var(--cds-text-muted)]">色标</span>
         <div className="flex items-center gap-0.5">
-          {COLOR_LABELS.map((c) => {
+          {COLOR_LABELS.map((c, index) => {
             const selected = currentColor === c.id;
             return (
               <button
                 key={c.id}
                 type="button"
                 aria-label={`色标 ${c.name}`}
-                title={`${c.name}色标记（再按清除）`}
+                title={`${c.name}色标记 F${index + 1}（再按清除）`}
                 onClick={() => onSetColorLabel(targetIds, selected ? "" : c.id)}
                 className="w-6.5 h-6.5 rounded-full flex items-center justify-center hover:bg-[var(--cds-alpha-1)] cursor-pointer"
               >

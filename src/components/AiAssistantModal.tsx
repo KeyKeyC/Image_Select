@@ -417,12 +417,23 @@ export function AiAssistantModal({
               </label>
               <select
                 value={cfg.protocol}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextProtocol = e.target.value as AiProtocol;
+                  const curPreset = PROVIDER_PRESETS.find(
+                    (p) => p.id === cfg.provider_preset
+                  );
+                  const nextPreset =
+                    curPreset &&
+                    curPreset.id !== "custom" &&
+                    curPreset.protocol !== nextProtocol
+                      ? "custom"
+                      : cfg.provider_preset;
                   onUpdateConfig({
                     ...cfg,
-                    protocol: e.target.value as AiProtocol,
-                  })
-                }
+                    protocol: nextProtocol,
+                    provider_preset: nextPreset,
+                  });
+                }}
                 style={{ boxShadow: "var(--cds-panel-shadow)" }}
                 className="w-full h-9 px-3 rounded-lg bg-[var(--cds-surface-3)] text-[13.5px] text-[var(--cds-text-primary)] cursor-pointer"
               >
@@ -962,16 +973,22 @@ export function AiAssistantModal({
             <textarea
               rows={3}
               value={cfg.tag_scope_text ?? ""}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nextText = e.target.value;
+                const hasText = nextText.trim().length > 0;
+                if (!hasText) {
+                  setScopeNotice(null);
+                }
                 onUpdateConfig({
                   ...cfg,
-                  tag_scope_text: e.target.value,
+                  tag_scope_text: nextText,
+                  tag_scope_source: hasText ? cfg.tag_scope_source : "",
                   tag_scope_mode:
-                    e.target.value.trim() && cfg.tag_scope_mode === "free"
+                    hasText && cfg.tag_scope_mode === "free"
                       ? "prefer_list"
                       : cfg.tag_scope_mode,
-                })
-              }
+                });
+              }}
               placeholder="输入或粘贴允许 AI 选用的标签范围，或直接用自然语言描述要求（也可上方导入 Word .docx / TXT）：&#10;例如：人物互动、情绪微笑、逆光剪影、全景交代、近景特写、运镜稳定、空镜转场；要求结合景别与氛围打标"
               style={{ boxShadow: "var(--cds-panel-shadow)" }}
               className="w-full p-2.5 rounded-lg bg-[var(--cds-surface-3)] text-[13px] text-[var(--cds-text-primary)] placeholder:text-[var(--cds-text-muted)] leading-relaxed resize-y"

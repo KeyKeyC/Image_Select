@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
+
+static LIB_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -261,17 +266,91 @@ fn library_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("library.json"))
 }
 
-fn load_library_from_path(path: &PathBuf) -> Result<LibraryStore, String> {
-    if !path.exists() {
-        return Ok(LibraryStore::default());
+fn load_library_from_path(path: &Path) -> Result<LibraryStore, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LibraryStore::default());
+        }
+        Err(e) => return Err(format!("读取项目库失败 ({}): {}", path.display(), e)),
+    };
+    if text.trim().is_empty() {
+        return Err(format!(
+            "项目库文件为空，已阻止自动重建以免覆盖原文件: {}",
+            path.display()
+        ));
     }
-    let text = fs::read_to_string(path).map_err(|e| format!("读取项目库失败: {}", e))?;
-    Ok(serde_json::from_str::<LibraryStore>(&text).unwrap_or_default())
+    match serde_json::from_str::<LibraryStore>(&text) {
+        Ok(store) => Ok(store),
+        Err(parse_err) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let backup_name = format!("library.json.corrupt.{}.{}", std::process::id(), ts);
+            let backup_path = path.with_file_name(backup_name);
+            match fs::copy(path, &backup_path) {
+                Ok(_) => Err(format!(
+                    "项目库文件损坏，已备份至 {} ({})",
+                    backup_path.display(),
+                    parse_err
+                )),
+                Err(copy_err) => Err(format!(
+                    "项目库文件损坏且创建备份失败: {} (解析错误: {})",
+                    copy_err, parse_err
+                )),
+            }
+        }
+    }
 }
 
-fn save_library_to_path(path: &PathBuf, store: &LibraryStore) -> Result<(), String> {
+fn save_library_to_path(path: &Path, store: &LibraryStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建项目库目录失败: {}", e))?;
+    }
     let json = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| format!("保存项目库失败: {}", e))
+    let seq = LIB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("library.json.tmp.{}.{}", std::process::id(), seq);
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时项目库文件失败: {}", e))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("写入项目库失败: {}", e))?;
+        f.flush()
+            .map_err(|e| format!("刷新项目库缓冲失败: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("同步项目库到磁盘失败: {}", e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) if attempt < 5 && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("保存项目库失败: {}", e));
+    }
+    Ok(())
 }
 
 pub fn load_library_sync(app: &AppHandle) -> Result<LibraryStore, String> {
@@ -293,4 +372,68 @@ pub fn load_library_standalone() -> Result<LibraryStore, String> {
 pub fn save_library_standalone(store: &LibraryStore) -> Result<(), String> {
     let path = app_data_dir_fallback()?.join("library.json");
     save_library_to_path(&path, store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_library_atomic_save_and_corrupt_backup() {
+        let dir = std::env::temp_dir().join(format!("image_select_lib_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lib_path = dir.join("library.json");
+
+        let mut store = LibraryStore {
+            tutorial_completed: true,
+            ..Default::default()
+        };
+        store.history.push(HistoryEntry {
+            path: "E:\\TestShoot".to_string(),
+            note: "ok".to_string(),
+            total: 10,
+            reviewed: 5,
+            kept: 3,
+            last_opened_ms: 1234,
+            last_item_id: None,
+            last_item_name: None,
+        });
+        save_library_to_path(&lib_path, &store).unwrap();
+        let loaded = load_library_from_path(&lib_path).unwrap();
+        assert!(loaded.tutorial_completed);
+        assert_eq!(loaded.history.len(), 1);
+
+        // Corrupt JSON must NOT wipe to default; must back up and return Err
+        fs::write(&lib_path, "{ invalid json !!!").unwrap();
+        let err = load_library_from_path(&lib_path).unwrap_err();
+        assert!(err.contains("corrupt") || err.contains("损坏"));
+        let has_backup = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("library.json.corrupt."));
+        assert!(has_backup, "corrupt backup file must be created");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b4_missing_defaults_while_empty_or_unreadable_library_errors() {
+        let dir = std::env::temp_dir().join(format!("image_select_lib_b4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(load_library_from_path(&missing).unwrap().history.is_empty());
+
+        let empty = dir.join("empty.json");
+        fs::write(&empty, "   \n  ").unwrap();
+        assert!(load_library_from_path(&empty).is_err());
+
+        let as_dir = dir.join("library_dir.json");
+        fs::create_dir_all(&as_dir).unwrap();
+        assert!(load_library_from_path(&as_dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, CheckCircle2, FolderOpen, FolderSearch, Trash2 } from "lucide-react";
 import type {
@@ -20,7 +20,7 @@ interface RelocateFolderModalProps {
 }
 
 function normPath(p: string): string {
-  return p.replace(/[\\/]+$/, "").toLowerCase();
+  return p.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 function folderBaseName(p: string): string {
@@ -43,8 +43,17 @@ export function RelocateFolderModal({
   onOpenRemainingValid,
 }: RelocateFolderModalProps) {
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [pickingPath, setPickingPath] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [pendingEmpty, setPendingEmpty] = useState<PendingEmptyConfirm | null>(null);
+
+  const missingPathsKey = request.missingPaths.join("\0");
+  useEffect(() => {
+    setErrorMsg("");
+    setPendingEmpty((prev) =>
+      prev && request.missingPaths.includes(prev.oldPath) ? prev : null
+    );
+  }, [missingPathsKey]);
 
   const historyMap = useMemo(() => {
     const map = new Map<string, HistoryEntry>();
@@ -73,6 +82,8 @@ export function RelocateFolderModal({
 
   const handlePickReplacement = async (oldPath: string) => {
     setErrorMsg("");
+    setPendingEmpty(null);
+    setPickingPath(oldPath);
     try {
       const picked = await invoke<string | null>("pick_folder", {
         title: `重新选择「${folderBaseName(oldPath)}」移动后的文件夹`,
@@ -93,9 +104,12 @@ export function RelocateFolderModal({
       await executeRelocate(oldPath, picked);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setPickingPath(null);
     }
   };
 
+  const isLocked = busyPath !== null || pickingPath !== null;
   const isProject = request.mode === "project";
   const hasRemainingValid = isProject && request.validPaths.length > 0;
 
@@ -110,7 +124,7 @@ export function RelocateFolderModal({
       }
       icon={<FolderSearch className="w-4.5 h-4.5 text-[var(--cds-status-warn)]" />}
       size="md"
-      preventClose={busyPath !== null}
+      preventClose={isLocked}
       onClose={onClose}
       footer={
         <div className="w-full flex items-center justify-between gap-2">
@@ -119,7 +133,7 @@ export function RelocateFolderModal({
               <CdsButton
                 variant="secondary"
                 size="sm"
-                disabled={busyPath !== null}
+                disabled={isLocked}
                 onClick={() => onOpenRemainingValid(request.validPaths, request.projectId)}
               >
                 跳过缺失，先打开其余 {request.validPaths.length} 个目录
@@ -129,7 +143,7 @@ export function RelocateFolderModal({
           <CdsButton
             variant="ghost"
             size="sm"
-            disabled={busyPath !== null}
+            disabled={isLocked}
             onClick={onClose}
           >
             关闭
@@ -187,7 +201,15 @@ export function RelocateFolderModal({
                       <CdsButton
                         variant="ghost"
                         size="xs"
-                        disabled={isBusy}
+                        disabled={isLocked}
+                        onClick={() => setPendingEmpty(null)}
+                      >
+                        取消
+                      </CdsButton>
+                      <CdsButton
+                        variant="secondary"
+                        size="xs"
+                        disabled={isLocked}
                         onClick={() => handlePickReplacement(missingPath)}
                       >
                         重新选择
@@ -196,6 +218,7 @@ export function RelocateFolderModal({
                         variant="primary"
                         size="xs"
                         isLoading={isBusy}
+                        disabled={isLocked}
                         icon={<CheckCircle2 className="w-3.5 h-3.5" />}
                         onClick={() => executeRelocate(missingPath, pendingEmpty.pickedPath)}
                       >
@@ -208,7 +231,7 @@ export function RelocateFolderModal({
                     <CdsButton
                       variant="ghost"
                       size="sm"
-                      disabled={busyPath !== null}
+                      disabled={isLocked}
                       icon={<Trash2 className="w-3.5 h-3.5" />}
                       onClick={() => onRemoveMissing(missingPath, request.projectId)}
                     >
@@ -217,8 +240,8 @@ export function RelocateFolderModal({
                     <CdsButton
                       variant="primary"
                       size="sm"
-                      isLoading={isBusy}
-                      disabled={busyPath !== null}
+                      isLoading={isBusy || pickingPath === missingPath}
+                      disabled={isLocked}
                       icon={<FolderOpen className="w-3.5 h-3.5" />}
                       onClick={() => handlePickReplacement(missingPath)}
                     >

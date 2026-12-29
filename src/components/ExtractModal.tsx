@@ -1,13 +1,12 @@
 import { FolderOpen, FolderOutput } from "lucide-react";
 import type { ExtractProgress, ExtractResult, FolderLayout } from "../types";
+import type { ExtractScope, planExtraction } from "../utils/appLogic";
 import { CdsButton } from "./CdsButton";
 import { CdsDialog } from "./CdsDialog";
 
-export type ExtractScope = "keep_all" | "filtered_keep" | "filtered_all";
-
 interface ExtractModalProps {
   keepCount: number;
-  filteredKeepCount: number;
+  plan: ReturnType<typeof planExtraction>;
   filteredCount: number;
   extractScope: ExtractScope;
   setExtractScope: (s: ExtractScope) => void;
@@ -22,6 +21,7 @@ interface ExtractModalProps {
   extracting: boolean;
   progress: ExtractProgress | null;
   extractResult: ExtractResult | null;
+  resultTargetDir: string | null;
   onChooseDir: () => void;
   onExtract: () => void;
   onCancelExtract: () => void;
@@ -31,7 +31,7 @@ interface ExtractModalProps {
 
 export function ExtractModal({
   keepCount,
-  filteredKeepCount,
+  plan,
   filteredCount,
   extractScope,
   setExtractScope,
@@ -46,18 +46,16 @@ export function ExtractModal({
   extracting,
   progress,
   extractResult,
+  resultTargetDir,
   onChooseDir,
   onExtract,
   onCancelExtract,
   onOpenExtractDir,
   onClose,
 }: ExtractModalProps) {
-  const activeCount =
-    extractScope === "keep_all"
-      ? keepCount
-      : extractScope === "filtered_keep"
-      ? filteredKeepCount
-      : filteredCount;
+  const activeCount = plan.targets.length;
+  const move = extractMode === "move";
+  const failed = Boolean(extractResult?.errors.length);
 
   const pct =
     progress && progress.total > 0
@@ -85,7 +83,7 @@ export function ExtractModal({
         ) : (
           <>
             <div>
-              {extractResult && extractDir && (
+              {extractResult && resultTargetDir && (
                 <CdsButton
                   variant="secondary"
                   size="md"
@@ -101,12 +99,12 @@ export function ExtractModal({
                 关闭
               </CdsButton>
               <CdsButton
-                variant="primary"
+                variant={move ? "danger" : "primary"}
                 size="md"
-                disabled={!extractDir || activeCount === 0}
+                disabled={!extractDir.trim() || activeCount === 0}
                 onClick={onExtract}
               >
-                开始提取
+                {move ? "移动 " + activeCount + " 项" : "开始提取"}
               </CdsButton>
             </div>
           </>
@@ -118,6 +116,7 @@ export function ExtractModal({
           提取范围
         </label>
         <select
+          aria-label="提取范围"
           disabled={extracting}
           value={extractScope}
           onChange={(e) => setExtractScope(e.target.value as ExtractScope)}
@@ -125,13 +124,23 @@ export function ExtractModal({
           className="w-full h-9 bg-[var(--cds-surface-3)] rounded-lg px-3 text-[13.5px] text-[var(--cds-text-primary)] cursor-pointer"
         >
           <option value="keep_all">全部已保留素材 ({keepCount} 项)</option>
+          <option value="selected" disabled={!plan.selected}>仅当前选中 ({plan.selected} 项)</option>
           <option value="filtered_keep">
-            当前筛选结果中的保留项 ({filteredKeepCount} 项)
+            当前筛选结果中的保留项 ({plan.filteredKept} 项)
           </option>
           <option value="filtered_all">
             当前筛选的全部结果（如按标签提取，{filteredCount} 项）
           </option>
         </select>
+        {extractScope === "selected" && !plan.selected && !extractResult && (
+          <p role="alert" className="mt-1 text-[var(--cds-status-reject)]">选中范围已变更，请重新选择素材。</p>
+        )}
+        {plan.skipped > 0 && <p className="mt-1 text-[var(--cds-text-muted)]">
+          按当前 JPG / RAW 选项跳过 {plan.skipped} 项，视频不受此选项影响。
+        </p>}
+        {plan.rejected > 0 && <p className="mt-1 text-[var(--cds-status-reject)]">
+          包含 {plan.rejected} 项已去除素材，请确认提取范围。
+        </p>}
       </div>
 
       <div>
@@ -141,6 +150,7 @@ export function ExtractModal({
         <div className="flex gap-2">
           <input
             type="text"
+            aria-label="目标文件夹"
             disabled={extracting}
             value={extractDir}
             onChange={(e) => setExtractDir(e.target.value)}
@@ -165,6 +175,7 @@ export function ExtractModal({
             操作方式
           </label>
           <select
+            aria-label="操作方式"
             disabled={extracting}
             value={extractMode}
             onChange={(e) =>
@@ -183,6 +194,7 @@ export function ExtractModal({
             JPG + RAW 选项
           </label>
           <select
+            aria-label="JPG + RAW 选项"
             disabled={extracting}
             value={rawOption}
             onChange={(e) =>
@@ -254,19 +266,19 @@ export function ExtractModal({
       {extractResult && (
         <div
           className={`p-3.5 rounded-xl text-[13px] space-y-1 ${
-            extractResult.cancelled
+            failed ? "bg-[var(--cds-status-reject-bg)]" : extractResult.cancelled
               ? "bg-[var(--cds-status-warn-bg)]"
               : "bg-[var(--cds-status-keep-bg)]"
           }`}
         >
           <p
             className={`font-medium ${
-              extractResult.cancelled
+              failed ? "text-[var(--cds-status-reject)]" : extractResult.cancelled
                 ? "text-[var(--cds-status-warn)]"
                 : "text-[var(--cds-status-keep)]"
             }`}
           >
-            {extractResult.cancelled ? "已取消提取（已完成部分）" : "提取完成"}：
+            {extractResult.cancelled ? "已取消提取（已完成部分）" : failed ? "提取遇到错误" : "提取完成"}　
             图片 {extractResult.extracted_images} 个 · RAW{" "}
             {extractResult.extracted_raws} 个 · 视频{" "}
             {extractResult.extracted_videos} 个

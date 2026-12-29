@@ -20,17 +20,38 @@ export function VerticalPaneResizer({
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(false);
   const startXRef = useRef(0);
+  const pointerIdRef = useRef<number | null>(null);
+  const captureElRef = useRef<HTMLDivElement | null>(null);
   const callbacksRef = useRef({ onDragStart, onDragDelta, onDragEnd });
   callbacksRef.current = { onDragStart, onDragDelta, onDragEnd };
 
   useEffect(() => {
     const handleMove = (e: PointerEvent) => {
       if (!draggingRef.current) return;
+      if (pointerIdRef.current !== null && e.pointerId !== pointerIdRef.current) return;
       callbacksRef.current.onDragDelta(e.clientX - startXRef.current);
     };
 
-    const stopDrag = () => {
+    const stopDrag = (e?: Event) => {
       if (!draggingRef.current) return;
+      if (
+        e instanceof PointerEvent &&
+        pointerIdRef.current !== null &&
+        e.pointerId !== pointerIdRef.current
+      ) {
+        return;
+      }
+      const pid = pointerIdRef.current;
+      const el = captureElRef.current;
+      pointerIdRef.current = null;
+      captureElRef.current = null;
+      if (el && pid !== null) {
+        try {
+          if (el.hasPointerCapture?.(pid)) {
+            el.releasePointerCapture(pid);
+          }
+        } catch {}
+      }
       draggingRef.current = false;
       setDragging(false);
       document.body.style.cursor = "";
@@ -41,11 +62,14 @@ export function VerticalPaneResizer({
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", stopDrag);
     window.addEventListener("pointercancel", stopDrag);
+    window.addEventListener("blur", stopDrag);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", stopDrag);
       window.removeEventListener("pointercancel", stopDrag);
+      window.removeEventListener("blur", stopDrag);
       if (draggingRef.current) {
+        draggingRef.current = false;
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
       }
@@ -61,6 +85,11 @@ export function VerticalPaneResizer({
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        pointerIdRef.current = e.pointerId;
+        captureElRef.current = e.currentTarget;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
         startXRef.current = e.clientX;
         draggingRef.current = true;
         setDragging(true);
@@ -112,17 +141,38 @@ export function HorizontalSectionResizer({
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(false);
   const startYRef = useRef(0);
+  const pointerIdRef = useRef<number | null>(null);
+  const captureElRef = useRef<HTMLDivElement | null>(null);
   const callbacksRef = useRef({ onDragStart, onDragDelta, onDragEnd });
   callbacksRef.current = { onDragStart, onDragDelta, onDragEnd };
 
   useEffect(() => {
     const handleMove = (e: PointerEvent) => {
       if (!draggingRef.current) return;
+      if (pointerIdRef.current !== null && e.pointerId !== pointerIdRef.current) return;
       callbacksRef.current.onDragDelta(e.clientY - startYRef.current);
     };
 
-    const stopDrag = () => {
+    const stopDrag = (e?: Event) => {
       if (!draggingRef.current) return;
+      if (
+        e instanceof PointerEvent &&
+        pointerIdRef.current !== null &&
+        e.pointerId !== pointerIdRef.current
+      ) {
+        return;
+      }
+      const pid = pointerIdRef.current;
+      const el = captureElRef.current;
+      pointerIdRef.current = null;
+      captureElRef.current = null;
+      if (el && pid !== null) {
+        try {
+          if (el.hasPointerCapture?.(pid)) {
+            el.releasePointerCapture(pid);
+          }
+        } catch {}
+      }
       draggingRef.current = false;
       setDragging(false);
       document.body.style.cursor = "";
@@ -133,11 +183,14 @@ export function HorizontalSectionResizer({
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", stopDrag);
     window.addEventListener("pointercancel", stopDrag);
+    window.addEventListener("blur", stopDrag);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", stopDrag);
       window.removeEventListener("pointercancel", stopDrag);
+      window.removeEventListener("blur", stopDrag);
       if (draggingRef.current) {
+        draggingRef.current = false;
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
       }
@@ -153,6 +206,11 @@ export function HorizontalSectionResizer({
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        pointerIdRef.current = e.pointerId;
+        captureElRef.current = e.currentTarget;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
         startYRef.current = e.clientY;
         draggingRef.current = true;
         setDragging(true);

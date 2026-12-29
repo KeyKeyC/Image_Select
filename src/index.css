@@ -497,6 +497,45 @@ body,
   box-shadow: var(--cds-shadow-popover);
 }
 
+/* The inspector, project title and button text all change the available
+   space independently of viewport width. Size controls against their strip. */
+.review-controls { container: controls / inline-size; }
+.grid-workspace { container: workspace / inline-size; }
+[data-compare-panel] { container: panel / inline-size; }
+.compare-caption, .compare-actions { white-space: nowrap; }
+.compare-actions { width: max-content; }
+@media (max-width: 1280px) {
+  .compare-tools { gap: 3px; padding-inline: 6px; }
+  .compare-tools button { padding-inline: 6px; }
+}
+@container panel (max-width: 320px) {
+  .compare-caption { max-width: calc(100% - 20px); padding-inline: 8px; height: 25px; }
+  .compare-actions { top: auto; bottom: 10px; right: 50%; transform: translateX(50%); }
+  .compare-reset, .compare-pick { bottom: 48px; }
+  .compare-reset:has(+ .compare-pick) { bottom: 78px; }
+}
+@container panel (max-width: 250px) {
+  .compare-caption { gap: 4px; }
+  .compare-caption > span:last-child { display: none; }
+}
+@container controls (max-width: 535px) {
+  .toolbar-sort { display: none; }
+}
+@container controls (max-width: 410px) {
+  .review-controls > [data-segmented] { width: 218px; font-size: 12.5px; }
+  .review-controls > [data-segmented] button { padding-inline: 4px; }
+}
+@container workspace (max-width: 610px) {
+  .selection-bar { gap: 4px; padding-inline: 8px; }
+  .selection-bar button { padding-inline: 8px; gap: 4px; }
+  .selection-bar button span { display: none; }
+}
+@container workspace (max-width: 440px) {
+  .selection-bar button { padding-inline: 7px; }
+  .selection-bar button svg { display: none; }
+  .selection-bar > span { padding-right: 4px; }
+}
+
 .cds-popover-surface {
   background: var(--cds-surface-popover);
   border: var(--cds-ring-hairline) solid var(--cds-border);

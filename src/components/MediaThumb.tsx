@@ -8,8 +8,14 @@ import { buildCssTransform, normalizeRotation } from "../utils/transform";
 const MAX_THUMB_CACHE = 4000;
 const thumbUrlCache = new Map<string, string>();
 const inflightMap = new Map<string, Promise<string>>();
+let thumbCacheEpoch = Date.now();
+
+function thumbAssetUrl(path: string, epoch = thumbCacheEpoch): string {
+  return `${convertFileSrc(path)}?rev=${epoch}`;
+}
 
 export function clearThumbUrlCache(): void {
+  thumbCacheEpoch += 1;
   thumbUrlCache.clear();
   inflightMap.clear();
   hoverPreviewUrlCache.clear();
@@ -19,14 +25,14 @@ export function clearThumbUrlCache(): void {
 export function seedThumbUrlCache(entries: [string, string][]): void {
   for (const [sourcePath, thumbFilePath] of entries) {
     if (!sourcePath || !thumbFilePath) continue;
-    setBoundedThumbCache(sourcePath, convertFileSrc(thumbFilePath));
+    setBoundedThumbCache(sourcePath, thumbAssetUrl(thumbFilePath));
   }
 }
 
 export function seedHoverPreviewCache(entries: [string, string][]): void {
   for (const [videoPath, previewFilePath] of entries) {
     if (!videoPath || !previewFilePath) continue;
-    setBoundedHoverPreviewCache(videoPath, convertFileSrc(previewFilePath));
+    setBoundedHoverPreviewCache(videoPath, thumbAssetUrl(previewFilePath));
   }
 }
 
@@ -57,19 +63,26 @@ function fetchThumbUrl(
   const existing = inflightMap.get(sourcePath);
   if (existing) return existing;
 
+  const epoch = thumbCacheEpoch;
   const promise = invoke<string>("get_thumbnail", {
     path: sourcePath,
     isRaw,
     isVideo,
   })
     .then((thumbPath) => {
-      const url = convertFileSrc(thumbPath);
-      setBoundedThumbCache(sourcePath, url);
-      inflightMap.delete(sourcePath);
+      const url = thumbAssetUrl(thumbPath, epoch);
+      if (epoch === thumbCacheEpoch) {
+        setBoundedThumbCache(sourcePath, url);
+      }
+      if (inflightMap.get(sourcePath) === promise) {
+        inflightMap.delete(sourcePath);
+      }
       return url;
     })
     .catch((err) => {
-      inflightMap.delete(sourcePath);
+      if (inflightMap.get(sourcePath) === promise) {
+        inflightMap.delete(sourcePath);
+      }
       throw err;
     });
 
@@ -103,15 +116,22 @@ function fetchHoverPreviewUrl(videoPath: string): Promise<string> {
   const existing = hoverPreviewInflight.get(videoPath);
   if (existing) return existing;
 
+  const epoch = thumbCacheEpoch;
   const promise = invoke<string>("get_video_hover_preview", { path: videoPath })
     .then((previewFilePath) => {
-      const url = convertFileSrc(previewFilePath);
-      setBoundedHoverPreviewCache(videoPath, url);
-      hoverPreviewInflight.delete(videoPath);
+      const url = thumbAssetUrl(previewFilePath, epoch);
+      if (epoch === thumbCacheEpoch) {
+        setBoundedHoverPreviewCache(videoPath, url);
+      }
+      if (hoverPreviewInflight.get(videoPath) === promise) {
+        hoverPreviewInflight.delete(videoPath);
+      }
       return url;
     })
     .catch((err) => {
-      hoverPreviewInflight.delete(videoPath);
+      if (hoverPreviewInflight.get(videoPath) === promise) {
+        hoverPreviewInflight.delete(videoPath);
+      }
       throw err;
     });
 
@@ -143,6 +163,10 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const hoveredRef = useRef<boolean>(false);
+  const hoverReqIdRef = useRef<number>(0);
+  const thumbRetriedRef = useRef(false);
+  const sourcePathRef = useRef<string | null>(sourcePath);
+  sourcePathRef.current = sourcePath;
 
   const normRot = normalizeRotation(item.rotation);
   const isRotatedSideways = normRot === 90 || normRot === 270;
@@ -151,6 +175,8 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
   useEffect(() => {
     setSrc(sourcePath ? thumbUrlCache.get(sourcePath) ?? null : null);
     setFailed(false);
+    thumbRetriedRef.current = false;
+    hoverReqIdRef.current += 1;
     hoveredRef.current = false;
     setHovered(false);
     setHoverVideoUrl(null);
@@ -164,6 +190,7 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
 
   useEffect(() => {
     return () => {
+      hoverReqIdRef.current += 1;
       hoveredRef.current = false;
       if (hoverTimerRef.current !== null) {
         window.clearTimeout(hoverTimerRef.current);
@@ -201,7 +228,7 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
       .catch(() => {
         if (!cancelled) {
           if (!isRaw && !isVideo) {
-            setSrc(convertFileSrc(sourcePath));
+            setSrc(thumbAssetUrl(sourcePath));
           } else {
             setFailed(true);
           }
@@ -222,31 +249,54 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
         if (!isVideo || !sourcePath) return;
         hoveredRef.current = true;
         setHovered(true);
+        setHoverVideoFailed(false);
         const cached = hoverPreviewUrlCache.get(sourcePath);
         if (cached) {
+          hoverReqIdRef.current += 1;
+          setHoverVideoLoading(false);
           setHoverVideoUrl(cached);
           return;
         }
         if (hoverTimerRef.current !== null) {
           window.clearTimeout(hoverTimerRef.current);
         }
+        const reqId = ++hoverReqIdRef.current;
+        const reqPath = sourcePath;
         hoverTimerRef.current = window.setTimeout(() => {
           hoverTimerRef.current = null;
-          if (!hoveredRef.current) return;
+          if (
+            !hoveredRef.current ||
+            hoverReqIdRef.current !== reqId ||
+            sourcePathRef.current !== reqPath
+          ) {
+            return;
+          }
+          setHoverVideoFailed(false);
           setHoverVideoLoading(true);
-          fetchHoverPreviewUrl(sourcePath)
+          fetchHoverPreviewUrl(reqPath)
             .then((url) => {
-              if (hoveredRef.current) {
+              if (
+                hoveredRef.current &&
+                hoverReqIdRef.current === reqId &&
+                sourcePathRef.current === reqPath
+              ) {
                 setHoverVideoUrl(url);
               }
             })
             .catch(() => {
-              if (hoveredRef.current) {
+              if (
+                hoveredRef.current &&
+                hoverReqIdRef.current === reqId &&
+                sourcePathRef.current === reqPath
+              ) {
                 setHoverVideoFailed(true);
               }
             })
             .finally(() => {
-              if (hoveredRef.current) {
+              if (
+                hoverReqIdRef.current === reqId &&
+                sourcePathRef.current === reqPath
+              ) {
                 setHoverVideoLoading(false);
               }
             });
@@ -254,6 +304,7 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
       }}
       onMouseLeave={() => {
         if (!isVideo) return;
+        hoverReqIdRef.current += 1;
         hoveredRef.current = false;
         setHovered(false);
         setHoverVideoFailed(false);
@@ -275,6 +326,22 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
               src={src}
               alt={item.base_name}
               decoding="async"
+              onError={() => {
+                if (!sourcePath || sourcePath !== sourcePathRef.current) return;
+                if (thumbUrlCache.get(sourcePath) === src) thumbUrlCache.delete(sourcePath);
+                // A cache file can disappear after prewarming. Ask the backend
+                // to regenerate it once, then fall back to the source if usable.
+                const original = !isRaw && !isVideo ? thumbAssetUrl(sourcePath) : null;
+                if (!thumbRetriedRef.current && src !== original) {
+                  thumbRetriedRef.current = true;
+                  setSrc(null);
+                } else if (original && src !== original) {
+                  setSrc(original);
+                } else {
+                  setFailed(true);
+                  setSrc(null);
+                }
+              }}
               draggable={false}
               style={{
                 transform: mediaCssTransform,
@@ -321,7 +388,13 @@ export function MediaThumb({ item, className = "" }: MediaThumbProps) {
             loop
             playsInline
             preload="auto"
-            onError={() => setHoverVideoFailed(true)}
+            onError={() => {
+              if (sourcePath && hoverPreviewUrlCache.get(sourcePath) === hoverVideoUrl) {
+                hoverPreviewUrlCache.delete(sourcePath);
+              }
+              setHoverVideoUrl(null);
+              setHoverVideoFailed(true);
+            }}
             style={{
               transform: mediaCssTransform,
               ...(isRotatedSideways

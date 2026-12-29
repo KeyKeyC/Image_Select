@@ -8,6 +8,7 @@ import {
   Sun,
   Trash2,
 } from "lucide-react";
+import { version as appVersion } from "../../package.json";
 import type { CacheStats, ThemeMode } from "../types";
 import { CdsButton } from "./CdsButton";
 import { CdsDialog } from "./CdsDialog";
@@ -57,6 +58,7 @@ export function SettingsModal({
       size="sm"
       titleId="settings-modal-title"
       title="软件设置"
+      headerRight={<span className="text-xs font-mono text-[var(--cds-text-muted)]">v{appVersion}</span>}
       subtitle="偏好配置、外观主题与内置教学"
       icon={<Settings className="w-4 h-4" />}
       closeLabel="关闭设置"

@@ -29,6 +29,7 @@ export function Filmstrip({
 }: FilmstripProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState<number>(800);
+  const [hasMeasured, setHasMeasured] = useState<boolean>(false);
   const [scrollLeft, setScrollLeft] = useState<number>(0);
 
   const totalWidth = Math.max(
@@ -38,48 +39,91 @@ export function Filmstrip({
 
   const didMountAlignRef = useRef<boolean>(false);
   const pendingInitialScrollLeftRef = useRef<number | null>(null);
+  const needsDeferredInitialAlignRef = useRef<boolean>(false);
   const prevActiveIdRef = useRef<string | null>(activeId);
   const prevActiveIndexRef = useRef<number>(activeIndex);
+  const activeIndexRef = useRef<number>(activeIndex);
+  activeIndexRef.current = activeIndex;
+  const itemsLengthRef = useRef<number>(items.length);
+  itemsLengthRef.current = items.length;
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const realW = el.clientWidth || 800;
-    setWidth(realW);
+    const realW = el.clientWidth;
+    if (realW > 0) {
+      setWidth((prev) => (prev === realW ? prev : realW));
+      setHasMeasured(true);
 
-    const totW = Math.max(
-      realW,
-      PAD_X * 2 + Math.max(0, items.length * STRIDE - ITEM_GAP)
-    );
-    let initialLeft = 0;
-    if (activeIndex >= 0) {
-      const rawLeft = PAD_X + activeIndex * STRIDE - realW / 2 + ITEM_WIDTH / 2;
-      initialLeft = Math.max(0, Math.min(Math.max(0, totW - realW), rawLeft));
+      const totW = Math.max(
+        realW,
+        PAD_X * 2 + Math.max(0, itemsLengthRef.current * STRIDE - ITEM_GAP)
+      );
+      let initialLeft = 0;
+      if (activeIndex >= 0) {
+        const rawLeft = PAD_X + activeIndex * STRIDE - realW / 2 + ITEM_WIDTH / 2;
+        initialLeft = Math.max(0, Math.min(Math.max(0, totW - realW), rawLeft));
+      }
+      pendingInitialScrollLeftRef.current = initialLeft;
+      needsDeferredInitialAlignRef.current = false;
+      el.scrollLeft = initialLeft;
+      setScrollLeft(initialLeft);
+    } else {
+      pendingInitialScrollLeftRef.current = null;
+      needsDeferredInitialAlignRef.current = true;
     }
-    pendingInitialScrollLeftRef.current = initialLeft;
-    el.scrollLeft = initialLeft;
-    setScrollLeft(initialLeft);
     prevActiveIdRef.current = activeId;
     prevActiveIndexRef.current = activeIndex;
     didMountAlignRef.current = true;
 
     const ro = new ResizeObserver(() => {
       const nw = el.clientWidth;
-      if (nw > 0) setWidth((prev) => (prev === nw ? prev : nw));
+      if (nw > 0) {
+        setWidth((prev) => (prev === nw ? prev : nw));
+        setHasMeasured(true);
+      }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
   useLayoutEffect(() => {
-    if (pendingInitialScrollLeftRef.current === null || !scrollRef.current) return;
     const el = scrollRef.current;
-    const maxLeft = Math.max(0, totalWidth - width);
-    const clamped = Math.max(0, Math.min(maxLeft, pendingInitialScrollLeftRef.current));
-    el.scrollLeft = clamped;
-    setScrollLeft(clamped);
-    pendingInitialScrollLeftRef.current = null;
-  }, [width, totalWidth]);
+    if (!el) return;
+    const measuredW = el.clientWidth;
+
+    if (needsDeferredInitialAlignRef.current) {
+      if (!hasMeasured || measuredW <= 0 || width !== measuredW) return;
+      const maxLeft = Math.max(0, totalWidth - width);
+      let initialLeft = 0;
+      if (activeIndexRef.current >= 0) {
+        const rawLeft = PAD_X + activeIndexRef.current * STRIDE - width / 2 + ITEM_WIDTH / 2;
+        initialLeft = Math.max(0, Math.min(maxLeft, rawLeft));
+      }
+      el.scrollLeft = initialLeft;
+      setScrollLeft((prev) => (prev === initialLeft ? prev : initialLeft));
+      needsDeferredInitialAlignRef.current = false;
+      return;
+    }
+
+    if (pendingInitialScrollLeftRef.current !== null) {
+      if (measuredW <= 0 || width !== measuredW) return;
+      const maxLeft = Math.max(0, totalWidth - width);
+      const clamped = Math.max(0, Math.min(maxLeft, pendingInitialScrollLeftRef.current));
+      el.scrollLeft = clamped;
+      setScrollLeft((prev) => (prev === clamped ? prev : clamped));
+      pendingInitialScrollLeftRef.current = null;
+      return;
+    }
+
+    if (measuredW <= 0) return;
+    const maxLeft = Math.max(0, totalWidth - measuredW);
+    if (el.scrollLeft > maxLeft) {
+      el.scrollLeft = maxLeft;
+    }
+    const clamped = Math.max(0, Math.min(maxLeft, el.scrollLeft));
+    setScrollLeft((prev) => (prev === clamped ? prev : clamped));
+  }, [width, totalWidth, hasMeasured]);
 
   // Snap active item to center when changing selection after mount
   useLayoutEffect(() => {

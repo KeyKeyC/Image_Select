@@ -77,12 +77,8 @@ fn push_ifd_long(entries: &mut Vec<[u8; 12]>, tag: u16, value: u32) {
     entries.push(e);
 }
 
-/// Builds a standards-compliant JPEG APP1 EXIF segment (big-endian TIFF) and injects it after SOI.
-fn inject_exif(jpeg_bytes: &[u8], spec: &ExifSpec<'_>) -> Vec<u8> {
-    if jpeg_bytes.len() < 2 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
-        return jpeg_bytes.to_vec();
-    }
-
+/// Builds a big-endian TIFF/EXIF header + IFD0 + ExifIFD payload for JPEG APP1 or outer TIFF RAW files.
+fn build_tiff_exif(spec: &ExifSpec<'_>) -> Vec<u8> {
     // Layout inside TIFF payload:
     // 0..8: "MM\x00*\x00\x00\x00\x08"
     // 8: IFD0 (4 entries: Make 0x010F, Model 0x0110, Orientation 0x0112, ExifIFD 0x8769)
@@ -158,7 +154,16 @@ fn inject_exif(jpeg_bytes: &[u8], spec: &ExifSpec<'_>) -> Vec<u8> {
     }
     tiff.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
     tiff.extend_from_slice(&data_buf);
+    tiff
+}
 
+/// Builds a standards-compliant JPEG APP1 EXIF segment (big-endian TIFF) and injects it after SOI.
+fn inject_exif(jpeg_bytes: &[u8], spec: &ExifSpec<'_>) -> Vec<u8> {
+    if jpeg_bytes.len() < 2 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+        return jpeg_bytes.to_vec();
+    }
+
+    let tiff = build_tiff_exif(spec);
     let seg_len = (2 + 6 + tiff.len()) as u16;
     let mut out = Vec::with_capacity(jpeg_bytes.len() + 2 + seg_len as usize);
     out.extend_from_slice(&jpeg_bytes[..2]);
@@ -167,6 +172,14 @@ fn inject_exif(jpeg_bytes: &[u8], spec: &ExifSpec<'_>) -> Vec<u8> {
     out.extend_from_slice(b"Exif\0\0");
     out.extend_from_slice(&tiff);
     out.extend_from_slice(&jpeg_bytes[2..]);
+    out
+}
+
+fn wrap_raw_with_exif(jpeg_bytes: &[u8], spec: &ExifSpec<'_>) -> Vec<u8> {
+    let tiff = build_tiff_exif(spec);
+    let mut out = Vec::with_capacity(tiff.len() + jpeg_bytes.len());
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(jpeg_bytes);
     out
 }
 
@@ -503,11 +516,8 @@ pub fn ensure_samples_in_dir(dir: &Path) -> Result<PathBuf, String> {
             fs::write(&jpg1, &bytes).map_err(|e| e.to_string())?;
         }
         if !arw1.exists() {
-            // Mock container prefix + valid >32KB embedded JPEG for RAW pairing demonstration
-            let mut raw_buf = Vec::with_capacity(64 + bytes.len());
-            raw_buf.extend_from_slice(b"MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00");
-            raw_buf.resize(64, 0);
-            raw_buf.extend_from_slice(&bytes);
+            // Outer TIFF IFD0 + ExifIFD header + valid >32KB embedded JPEG for RAW pairing & EXIF demonstration
+            let raw_buf = wrap_raw_with_exif(&bytes, &spec_landscape);
             fs::write(&arw1, &raw_buf).map_err(|e| e.to_string())?;
         }
     }
@@ -575,28 +585,22 @@ pub fn ensure_samples_in_dir(dir: &Path) -> Result<PathBuf, String> {
         fs::write(&jpg4, b4).map_err(|e| e.to_string())?;
     }
 
-    // 5. Pure RAW (.DNG) sample with >32KB embedded JPEG
+    // 5. Pure RAW (.DNG) sample with outer TIFF EXIF header + >32KB embedded JPEG
     let dng5 = dir.join("05_夜景光斑_纯RAW.DNG");
     if !dng5.exists() {
         let bokeh = gen_night_bokeh(1200, 800);
-        let b5 = encode_jpeg_with_exif(
-            &bokeh,
-            92,
-            &ExifSpec {
-                make: "ImageSelect Lab",
-                model: "Demo Camera M1",
-                lens: "Demo Wide 24mm F1.4",
-                focal_mm: 24,
-                fnumber_x10: 14,
-                shutter_den: 60,
-                iso: 1600,
-                date_str: "2026:12:01 20:05:41",
-            },
-        )?;
-        let mut dng_buf = Vec::with_capacity(64 + b5.len());
-        dng_buf.extend_from_slice(b"MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00");
-        dng_buf.resize(64, 0);
-        dng_buf.extend_from_slice(&b5);
+        let spec_dng = ExifSpec {
+            make: "ImageSelect Lab",
+            model: "Demo Camera M1",
+            lens: "Demo Wide 24mm F1.4",
+            focal_mm: 24,
+            fnumber_x10: 14,
+            shutter_den: 60,
+            iso: 1600,
+            date_str: "2026:12:01 20:05:41",
+        };
+        let b5 = encode_jpeg_with_exif(&bokeh, 92, &spec_dng)?;
+        let dng_buf = wrap_raw_with_exif(&b5, &spec_dng);
         fs::write(&dng5, dng_buf).map_err(|e| e.to_string())?;
     }
 

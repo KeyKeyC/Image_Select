@@ -3,5 +3,7 @@ dist/
 release_dist/
 src-tauri/target/
 src-tauri/gen/
+.swarm/
 .DS_Store
 *.log
+*.lnk

@@ -1,4 +1,6 @@
 import type { FolderViewPrefs, GroupByKey, MediaItem, SortDir, SortKey } from "../types";
+import { captureDay, parseExifDateMs } from "./captureTime.ts";
+export { parseExifDateMs };
 
 export const DEFAULT_FOLDER_VIEW_PREFS: FolderViewPrefs = {
   sortKey: "time",
@@ -10,7 +12,7 @@ const VIEW_PREFS_STORAGE_KEY = "image_select_folder_view_prefs_v1";
 const MAX_STORED_VIEW_PREFS = 300;
 
 export function normalizeScopePath(p: string): string {
-  return p.trim().replace(/[\\/]+$/, "").toLowerCase();
+  return p.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 export function buildViewScopeKey(
@@ -107,17 +109,6 @@ export function saveFolderViewPrefs(scopeKey: string, prefs: FolderViewPrefs): v
   }
 }
 
-export function parseExifDateMs(dateStr?: string | null): number | null {
-  if (!dateStr) return null;
-  const trimmed = dateStr.trim();
-  if (!trimmed) return null;
-  // Normalize "YYYY:MM:DD HH:MM:SS" -> "YYYY-MM-DD HH:MM:SS"
-  const normalized = trimmed.replace(/^(\d{4}):(\d{2}):(\d{2})/, "$1-$2-$3");
-  const ms = Date.parse(normalized);
-  if (Number.isFinite(ms) && ms > 0) return ms;
-  return null;
-}
-
 export function getItemTimestampMs(item: MediaItem): number {
   return parseExifDateMs(item.date_taken) ?? (item.modified_ms || 0);
 }
@@ -159,6 +150,8 @@ const STATUS_SORT_ORDER: Record<string, number> = {
   reject: 2,
 };
 
+const nameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 export function sortMediaItems(
   list: MediaItem[],
   sortKey: SortKey,
@@ -166,11 +159,12 @@ export function sortMediaItems(
 ): MediaItem[] {
   const arr = [...list];
   const dir = sortDir === "asc" ? 1 : -1;
+  const times = sortKey === "time" ? new Map(arr.map(item => [item, getItemTimestampMs(item)])) : null;
 
   arr.sort((a, b) => {
     let cmp = 0;
-    if (sortKey === "time") {
-      cmp = getItemTimestampMs(a) - getItemTimestampMs(b);
+    if (times) {
+      cmp = times.get(a)! - times.get(b)!;
     } else if (sortKey === "modified") {
       cmp = (a.modified_ms || 0) - (b.modified_ms || 0);
     } else if (sortKey === "size") {
@@ -182,18 +176,12 @@ export function sortMediaItems(
     } else if (sortKey === "status") {
       cmp = (STATUS_SORT_ORDER[a.status] ?? 9) - (STATUS_SORT_ORDER[b.status] ?? 9);
     } else {
-      cmp = a.base_name.localeCompare(b.base_name, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
+      cmp = nameOrder.compare(a.base_name, b.base_name);
     }
 
     if (cmp !== 0) return cmp * dir;
 
-    const nameCmp = a.base_name.localeCompare(b.base_name, undefined, {
-      numeric: true,
-      sensitivity: "base",
-    });
+    const nameCmp = nameOrder.compare(a.base_name, b.base_name);
     if (nameCmp !== 0) return nameCmp * dir;
     return a.id.localeCompare(b.id);
   });
@@ -228,8 +216,10 @@ function getSubdirLabel(item: MediaItem): { key: string; label: string } {
   }
   const cleanDir = item.dir_path.replace(/[\\/]+$/, "");
   const cleanRoot = (item.root_dir || "").replace(/[\\/]+$/, "");
-  if (cleanRoot && dirNorm.startsWith(rootNorm)) {
-    const rel = cleanDir.slice(cleanRoot.length).replace(/^[\\/]+/, "").replace(/\\/g, "/");
+  const slashDir = cleanDir.replace(/[\\/]+/g, "/");
+  const slashRoot = cleanRoot.replace(/[\\/]+/g, "/");
+  if (slashRoot && rootNorm && dirNorm.startsWith(`${rootNorm}/`)) {
+    const rel = slashDir.slice(slashRoot.length).replace(/^\/+/, "");
     if (rel) return { key: `dir:${dirNorm}`, label: rel };
   }
   const slash = Math.max(cleanDir.lastIndexOf("/"), cleanDir.lastIndexOf("\\"));
@@ -249,8 +239,7 @@ function getGroupMeta(
       return { key: info.key, label: info.label, sortRank: info.label };
     }
     case "date": {
-      const ms = getItemTimestampMs(item);
-      const day = formatDateDay(ms);
+      const day = captureDay(item.date_taken) || formatDateDay(item.modified_ms);
       return {
         key: `date:${day}`,
         label: day,

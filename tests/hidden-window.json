@@ -1,0 +1,17 @@
+{
+  "identifier": "com.imageselect.qa",
+  "build": { "beforeBuildCommand": "" },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Image Select isolated QA",
+        "width": 1440,
+        "height": 900,
+        "visible": false,
+        "focus": false,
+        "skipTaskbar": true
+      }
+    ]
+  }
+}

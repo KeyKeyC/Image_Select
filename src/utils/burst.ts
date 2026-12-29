@@ -1,4 +1,6 @@
 import type { MediaItem, SharpnessScore } from "../types";
+import { parseExifTimestampMs } from "./captureTime.ts";
+export { parseExifTimestampMs };
 
 export interface BurstGroup {
   id: string;
@@ -13,26 +15,6 @@ export interface GridDisplayEntry {
   burstCollapsed: boolean;
   burstMembers: MediaItem[];
   bestSharpnessId: string | null;
-}
-
-/** Parses EXIF DateTimeOriginal ("YYYY-MM-DD HH:MM:SS" or "YYYY:MM:DD HH:MM:SS"). */
-export function parseExifTimestampMs(dateTaken?: string | null): number | null {
-  if (!dateTaken) return null;
-  const trimmed = dateTaken.trim();
-  const match = /^(\d{4})[-:](\d{2})[-:](\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(
-    trimmed
-  );
-  if (!match) return null;
-  const [, y, mo, d, h, mi, s] = match;
-  const ms = Date.UTC(
-    Number(y),
-    Number(mo) - 1,
-    Number(d),
-    Number(h),
-    Number(mi),
-    Number(s)
-  );
-  return Number.isFinite(ms) ? ms : null;
 }
 
 const NAME_SORT = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
@@ -55,8 +37,13 @@ export function detectBurstGroups(
 
   datedImages.sort((a, b) => {
     if (a.item.dir_path !== b.item.dir_path) {
-      return a.item.dir_path.localeCompare(b.item.dir_path);
+      return a.item.dir_path < b.item.dir_path ? -1 : 1;
     }
+    // Interleaved cameras must not split each other's bursts. Unknown models
+    // form their own stream so they cannot bridge two unrelated cameras.
+    const cameraA = a.item.camera?.trim() ?? "";
+    const cameraB = b.item.camera?.trim() ?? "";
+    if (cameraA !== cameraB) return cameraA < cameraB ? -1 : 1;
     if (a.ts !== b.ts) return a.ts - b.ts;
     return NAME_SORT.compare(a.item.base_name, b.item.base_name);
   });
@@ -81,10 +68,7 @@ export function detectBurstGroups(
     }
     const prev = current.items[current.items.length - 1];
     const sameFolder = prev.dir_path === entry.item.dir_path;
-    const sameCam =
-      !prev.camera ||
-      !entry.item.camera ||
-      prev.camera.trim() === entry.item.camera.trim();
+    const sameCam = (prev.camera?.trim() ?? "") === (entry.item.camera?.trim() ?? "");
     const withinWindow = entry.ts - current.lastTs <= maxGapMs;
 
     if (sameFolder && sameCam && withinWindow && current.items.length < 24) {
@@ -117,12 +101,43 @@ export function getBestSharpnessIdInGroup(
   let bestScore = -1;
   for (const m of members) {
     const s = sharpnessMap[m.id]?.score;
-    if (s !== undefined && s > bestScore) {
+    if (s === undefined || !Number.isFinite(s)) return null;
+    if (s > bestScore) {
       bestScore = s;
       bestId = m.id;
     }
   }
   return bestScore > 0 ? bestId : null;
+}
+
+export function visibleBursts(groups: BurstGroup[], filtered: MediaItem[]): MediaItem[][] {
+  const ids = new Set(filtered.map(item => item.id));
+  return groups.map(g => g.items.filter(item => ids.has(item.id))).filter(g => g.length > 1);
+}
+
+export function gridSelectionIds(entries: GridDisplayEntry[], exclude?: ReadonlySet<string>) {
+  return entries.flatMap(e => e.burstCollapsed ? e.burstMembers.map(m => m.id) : [e.item.id])
+    .filter(id => !exclude?.has(id));
+}
+
+export async function scoreBursts(
+  groups: MediaItem[][],
+  existing: Record<string, SharpnessScore>,
+  request: (batch: MediaItem[]) => Promise<SharpnessScore[]>,
+  isCurrent: () => boolean,
+  onBatch: (scores: SharpnessScore[], done: number, total: number) => void
+) {
+  const pending = groups.flat().filter(i => !existing[i.id]);
+  let scored = 0;
+  for (let at = 0; at < pending.length; at += 16) {
+    if (!isCurrent()) return null;
+    const batch = pending.slice(at, at + 16);
+    const scores = await request(batch);
+    if (!isCurrent()) return null;
+    scored += scores.length;
+    onBatch(scores, at + batch.length, pending.length);
+  }
+  return { scored, total: pending.length };
 }
 
 export function pickBurstCover(
@@ -154,18 +169,32 @@ export function buildGridDisplayEntries(
     if (burstStackingOn && onlyShowBursts) {
       return [];
     }
+    const filteredSet = new Set(filteredItems.map((i) => i.id));
     return filteredItems.map((item) => {
       const hit = byItemId.get(item.id);
-      const bestId = hit
-        ? getBestSharpnessIdInGroup(hit.group.items, sharpnessMap)
-        : null;
+      const visibleMembers = hit
+        ? hit.group.items.filter((m) => filteredSet.has(m.id))
+        : [];
+      if (!hit || visibleMembers.length < 2) {
+        return {
+          item,
+          burstId: null,
+          burstTotal: 1,
+          burstIndex: 0,
+          burstCollapsed: false,
+          burstMembers: [item],
+          bestSharpnessId: null,
+        };
+      }
+      const bestId = getBestSharpnessIdInGroup(visibleMembers, sharpnessMap);
+      const mIdx = visibleMembers.findIndex((m) => m.id === item.id);
       return {
         item,
-        burstId: hit ? hit.group.id : null,
-        burstTotal: hit ? hit.group.items.length : 1,
-        burstIndex: hit ? hit.index : 0,
+        burstId: hit.group.id,
+        burstTotal: visibleMembers.length,
+        burstIndex: mIdx >= 0 ? mIdx : 0,
         burstCollapsed: false,
-        burstMembers: hit ? hit.group.items : [item],
+        burstMembers: visibleMembers,
         bestSharpnessId: bestId,
       };
     });

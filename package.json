@@ -1,10 +1,13 @@
 {
   "name": "image-select",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "version:patch": "node scripts/version.mjs patch",
+    "version:check": "node scripts/version.mjs check",
+    "prebuild": "npm run version:check",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

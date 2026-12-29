@@ -66,6 +66,7 @@ struct IfdEntry<'a> {
     field_type: u16,
     count: usize,
     raw_value: [u8; 4],
+    ptr: Option<usize>,
     data: Option<&'a [u8]>,
 }
 
@@ -78,9 +79,10 @@ fn parse_ifd<'a>(
     if count == 0 || count > 512 {
         return None;
     }
-    let entries_start = ifd_offset + 2;
-    let entries_end = entries_start.checked_add(count * 12)?;
-    if entries_end + 4 > base.len() {
+    let entries_start = ifd_offset.checked_add(2)?;
+    let entries_bytes = count.checked_mul(12)?;
+    let entries_end = entries_start.checked_add(entries_bytes)?;
+    if entries_end.checked_add(4)? > base.len() {
         return None;
     }
 
@@ -98,13 +100,14 @@ fn parse_ifd<'a>(
         if total > 2 * 1024 * 1024 {
             continue;
         }
-        let data = if total == 0 {
-            None
+        let (ptr, data) = if total == 0 {
+            (None, None)
         } else if total <= 4 {
-            base.get(off + 8..off + 8 + total)
+            (None, base.get(off + 8..off + 8 + total))
         } else {
-            let ptr = u32_at(base, off + 8, e)? as usize;
-            base.get(ptr..ptr.saturating_add(total))
+            let p = u32_at(base, off + 8, e)? as usize;
+            let slice = p.checked_add(total).and_then(|end| base.get(p..end));
+            (Some(p), slice)
         };
 
         out.push(IfdEntry {
@@ -112,12 +115,32 @@ fn parse_ifd<'a>(
             field_type,
             count: cnt,
             raw_value,
+            ptr,
             data,
         });
     }
 
     let next_ifd = u32_at(base, entries_end, e)? as usize;
     Some((out, next_ifd))
+}
+
+fn slice_offset_in_parent(parent: &[u8], child: &[u8]) -> Option<usize> {
+    let p_start = parent.as_ptr() as usize;
+    let c_start = child.as_ptr() as usize;
+    let off = c_start.checked_sub(p_start)?;
+    let end = off.checked_add(child.len())?;
+    if end <= parent.len() {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+fn entry_within_mn(ent: &IfdEntry<'_>, mn_offset: usize, mn_len: usize) -> bool {
+    match ent.ptr {
+        Some(p) => p >= mn_offset && p < mn_offset.saturating_add(mn_len),
+        None => true,
+    }
 }
 
 fn read_u16_vec(data: &[u8], count: usize, e: Endian) -> Vec<u16> {
@@ -154,10 +177,10 @@ fn find_entry_u32(entry: &IfdEntry<'_>, e: Endian) -> Option<usize> {
 
 /// Transforms an unoriented normalized rect `[x, y, w, h]` into oriented image coordinates.
 pub fn orient_norm_rect(x: f32, y: f32, w: f32, h: f32, orientation: u32) -> (f32, f32, f32, f32) {
-    let x = x.clamp(0.0, 1.0);
-    let y = y.clamp(0.0, 1.0);
-    let w = w.clamp(0.0, 1.0 - x);
-    let h = h.clamp(0.0, 1.0 - y);
+    let x = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
+    let y = if y.is_nan() { 0.0 } else { y.clamp(0.0, 1.0) };
+    let w = if w.is_nan() { 0.0 } else { w.clamp(0.0, (1.0 - x).max(0.0)) };
+    let h = if h.is_nan() { 0.0 } else { h.clamp(0.0, (1.0 - y).max(0.0)) };
 
     let (nx, ny, nw, nh) = match orientation {
         2 => (1.0 - x - w, y, w, h),
@@ -169,9 +192,14 @@ pub fn orient_norm_rect(x: f32, y: f32, w: f32, h: f32, orientation: u32) -> (f3
         8 => (y, 1.0 - x - w, h, w),
         _ => (x, y, w, h),
     };
-    let nx = nx.clamp(0.0, 1.0);
-    let ny = ny.clamp(0.0, 1.0);
-    (nx, ny, nw.clamp(0.005, 1.0 - nx), nh.clamp(0.005, 1.0 - ny))
+    let nx = nx.clamp(0.0, 0.995);
+    let ny = ny.clamp(0.0, 0.995);
+    (
+        nx,
+        ny,
+        nw.clamp(0.005, (1.0 - nx).max(0.005)),
+        nh.clamp(0.005, (1.0 - ny).max(0.005)),
+    )
 }
 
 fn make_centered_box(
@@ -299,7 +327,7 @@ fn parse_canon_af_info(
         return None;
     }
 
-    let bit_words = (num_pts + 15) / 16;
+    let bit_words = num_pts.div_ceil(16);
     let in_focus_words: Vec<u16> = vals
         .get(in_focus_start..in_focus_start + bit_words)
         .unwrap_or(&[])
@@ -328,8 +356,8 @@ fn parse_canon_af_info(
         }
         let cx = (0.5 + (vals[xpos_start + idx] as f32) / fw).clamp(0.02, 0.98);
         let cy = (0.5 - (vals[ypos_start + idx] as f32) / fh).clamp(0.02, 0.98);
-        let bw = ((vals[widths_start + idx].abs() as f32) / fw).clamp(0.016, 0.45);
-        let bh = ((vals[heights_start + idx].abs() as f32) / fh).clamp(0.016, 0.45);
+        let bw = ((vals[widths_start + idx].unsigned_abs() as f32) / fw).clamp(0.016, 0.45);
+        let bh = ((vals[heights_start + idx].unsigned_abs() as f32) / fh).clamp(0.016, 0.45);
         let b = make_centered_box(cx, cy, bw, bh, "af_point", in_focus, orientation);
         if in_focus {
             focus_boxes.push(b);
@@ -353,31 +381,19 @@ fn parse_canon_af_info(
     })
 }
 
-fn parse_sony_makernote(
-    tiff_base: &[u8],
-    mn: &[u8],
+fn extract_sony_from_entries(
+    entries: &[IfdEntry<'_>],
     e: Endian,
     orientation: u32,
+    bounds: Option<(usize, usize)>,
 ) -> Option<FocusOverlayData> {
-    let ifd_rel = if mn.starts_with(b"SONY DSC \0\0\0") || mn.starts_with(b"SONY CAM \0\0\0") {
-        12
-    } else {
-        0
-    };
-    // Sony offsets are usually relative to the outer TIFF base; fall back to mn-local if outside.
-    let mn_offset_in_tiff = (mn.as_ptr() as usize).saturating_sub(tiff_base.as_ptr() as usize);
-    let in_parent = mn.as_ptr() as usize >= tiff_base.as_ptr() as usize
-        && mn_offset_in_tiff + mn.len() <= tiff_base.len();
-
-    let (entries, _) = if in_parent {
-        parse_ifd(tiff_base, mn_offset_in_tiff + ifd_rel, e)
-            .or_else(|| parse_ifd(mn, ifd_rel, e))?
-    } else {
-        parse_ifd(mn, ifd_rel, e)?
-    };
-
     for tag_id in [0x2027u16, 0x204au16] {
         if let Some(ent) = entries.iter().find(|x| x.tag == tag_id) {
+            if let Some((mn_off, mn_len)) = bounds {
+                if !entry_within_mn(ent, mn_off, mn_len) {
+                    continue;
+                }
+            }
             if let Some(bytes) = ent.data {
                 let vals = read_u16_vec(bytes, ent.count, e);
                 if vals.len() >= 4 && vals[0] > 0 && vals[1] > 0 {
@@ -408,24 +424,47 @@ fn parse_sony_makernote(
     None
 }
 
-fn parse_canon_makernote(
+fn parse_sony_makernote(
     tiff_base: &[u8],
     mn: &[u8],
     e: Endian,
     orientation: u32,
 ) -> Option<FocusOverlayData> {
-    let mn_offset = (mn.as_ptr() as usize).saturating_sub(tiff_base.as_ptr() as usize);
-    let in_parent =
-        mn.as_ptr() as usize >= tiff_base.as_ptr() as usize && mn_offset + mn.len() <= tiff_base.len();
-
-    let (entries, _) = if in_parent {
-        parse_ifd(tiff_base, mn_offset, e).or_else(|| parse_ifd(mn, 0, e))?
+    let ifd_rel = if mn.starts_with(b"SONY DSC \0\0\0") || mn.starts_with(b"SONY CAM \0\0\0") {
+        12
     } else {
-        parse_ifd(mn, 0, e)?
+        0
     };
+    // Sony offsets are usually relative to the outer TIFF base; fall back to mn-local if outside or invalid.
+    if let Some(mn_offset) = slice_offset_in_parent(tiff_base, mn) {
+        if let Some(ifd_off) = mn_offset.checked_add(ifd_rel) {
+            if let Some((entries, _)) = parse_ifd(tiff_base, ifd_off, e) {
+                if let Some(res) =
+                    extract_sony_from_entries(&entries, e, orientation, Some((mn_offset, mn.len())))
+                {
+                    return Some(res);
+                }
+            }
+        }
+    }
 
+    let (entries, _) = parse_ifd(mn, ifd_rel, e)?;
+    extract_sony_from_entries(&entries, e, orientation, None)
+}
+
+fn extract_canon_from_entries(
+    entries: &[IfdEntry<'_>],
+    e: Endian,
+    orientation: u32,
+    bounds: Option<(usize, usize)>,
+) -> Option<FocusOverlayData> {
     for (tag_id, tag_label) in [(0x0026u16, "AFInfo2"), (0x003cu16, "AFInfo3")] {
         if let Some(ent) = entries.iter().find(|x| x.tag == tag_id) {
+            if let Some((mn_off, mn_len)) = bounds {
+                if !entry_within_mn(ent, mn_off, mn_len) {
+                    continue;
+                }
+            }
             if let Some(bytes) = ent.data {
                 let vals = read_i16_vec(bytes, ent.count, e);
                 if let Some(res) = parse_canon_af_info(&vals, orientation, tag_label) {
@@ -435,6 +474,26 @@ fn parse_canon_makernote(
         }
     }
     None
+}
+
+fn parse_canon_makernote(
+    tiff_base: &[u8],
+    mn: &[u8],
+    e: Endian,
+    orientation: u32,
+) -> Option<FocusOverlayData> {
+    if let Some(mn_offset) = slice_offset_in_parent(tiff_base, mn) {
+        if let Some((entries, _)) = parse_ifd(tiff_base, mn_offset, e) {
+            if let Some(res) =
+                extract_canon_from_entries(&entries, e, orientation, Some((mn_offset, mn.len())))
+            {
+                return Some(res);
+            }
+        }
+    }
+
+    let (entries, _) = parse_ifd(mn, 0, e)?;
+    extract_canon_from_entries(&entries, e, orientation, None)
 }
 
 fn parse_fujifilm_makernote(
@@ -474,26 +533,19 @@ fn parse_fujifilm_makernote(
     })
 }
 
-fn parse_panasonic_makernote(
-    tiff_base: &[u8],
-    mn: &[u8],
+fn extract_panasonic_from_entries(
+    entries: &[IfdEntry<'_>],
     e: Endian,
     orientation: u32,
     raw_dims: Option<(u32, u32)>,
+    bounds: Option<(usize, usize)>,
 ) -> Option<FocusOverlayData> {
-    if !mn.starts_with(b"Panasonic\0\0\0") || mn.len() < 16 {
-        return None;
-    }
-    let mn_offset = (mn.as_ptr() as usize).saturating_sub(tiff_base.as_ptr() as usize);
-    let in_parent =
-        mn.as_ptr() as usize >= tiff_base.as_ptr() as usize && mn_offset + mn.len() <= tiff_base.len();
-
-    let (entries, _) = if in_parent {
-        parse_ifd(tiff_base, mn_offset + 12, e).or_else(|| parse_ifd(mn, 12, e))?
-    } else {
-        parse_ifd(mn, 12, e)?
-    };
     let ent = entries.iter().find(|x| x.tag == 0x004d)?;
+    if let Some((mn_off, mn_len)) = bounds {
+        if !entry_within_mn(ent, mn_off, mn_len) {
+            return None;
+        }
+    }
     let bytes = ent.data?;
     if bytes.len() < 16 {
         return None;
@@ -522,6 +574,35 @@ fn parse_panasonic_makernote(
         af_area_mode: Some("AFPointPosition".to_string()),
         boxes: vec![b],
     })
+}
+
+fn parse_panasonic_makernote(
+    tiff_base: &[u8],
+    mn: &[u8],
+    e: Endian,
+    orientation: u32,
+    raw_dims: Option<(u32, u32)>,
+) -> Option<FocusOverlayData> {
+    if !mn.starts_with(b"Panasonic\0\0\0") || mn.len() < 16 {
+        return None;
+    }
+    if let Some(mn_offset) = slice_offset_in_parent(tiff_base, mn) {
+        if let Some(ifd_off) = mn_offset.checked_add(12) {
+            if let Some((entries, _)) = parse_ifd(tiff_base, ifd_off, e) {
+                if let Some(res) = extract_panasonic_from_entries(
+                    &entries,
+                    e,
+                    orientation,
+                    raw_dims,
+                    Some((mn_offset, mn.len())),
+                ) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    let (entries, _) = parse_ifd(mn, 12, e)?;
+    extract_panasonic_from_entries(&entries, e, orientation, raw_dims, None)
 }
 
 fn nikon_51pt_rc(pt: u8) -> Option<(usize, usize)> {
@@ -642,14 +723,14 @@ fn nikon_af_mode_label(ver: &[u8], data: &[u8]) -> String {
 fn grid_box(
     r: usize,
     c: usize,
-    rows: usize,
-    cols: usize,
+    grid: (usize, usize),
     x_span: (f32, f32),
     y_span: (f32, f32),
-    bw: f32,
-    bh: f32,
+    box_size: (f32, f32),
     orientation: u32,
 ) -> FocusPointBox {
+    let (rows, cols) = grid;
+    let (bw, bh) = box_size;
     let cx = if cols <= 1 {
         0.5
     } else {
@@ -679,20 +760,21 @@ fn parse_nikon_af_info2(
     let is_v04_plus = ver.len() == 4 && ver[0] == b'0' && ver[1] >= b'4';
 
     // 1. Direct normalized AF area rectangle (Z-series mirrorless + DSLR LiveView contrast/hybrid AF)
-    let coord_spec: Option<(usize, usize, usize, usize, usize, usize, Option<usize>, bool)> =
-        if is_v0100 {
-            Some((0x10, 0x12, 0x14, 0x16, 0x18, 0x1a, Some(0x1c), data[4] == 1))
-        } else if is_v0101 {
-            Some((0x46, 0x48, 0x4a, 0x4c, 0x4e, 0x50, Some(0x52), data[4] == 1))
-        } else if is_v03 {
-            Some((0x2a, 0x2c, 0x2e, 0x30, 0x32, 0x34, None, data[7] == 1))
-        } else if is_v04_plus {
-            Some((0x3e, 0x40, 0x42, 0x44, 0x46, 0x48, Some(0x4a), data[7] == 1))
-        } else {
-            None
-        };
+    struct NikonCoordSpec(usize, usize, usize, usize, usize, usize, Option<usize>, bool);
+    let coord_spec = if is_v0100 {
+        Some(NikonCoordSpec(0x10, 0x12, 0x14, 0x16, 0x18, 0x1a, Some(0x1c), data[4] == 1))
+    } else if is_v0101 {
+        Some(NikonCoordSpec(0x46, 0x48, 0x4a, 0x4c, 0x4e, 0x50, Some(0x52), data[4] == 1))
+    } else if is_v03 {
+        Some(NikonCoordSpec(0x2a, 0x2c, 0x2e, 0x30, 0x32, 0x34, None, data[7] == 1))
+    } else if is_v04_plus {
+        Some(NikonCoordSpec(0x3e, 0x40, 0x42, 0x44, 0x46, 0x48, Some(0x4a), data[7] == 1))
+    } else {
+        None
+    };
 
-    if let Some((w_off, h_off, x_off, y_off, bw_off, bh_off, focus_off, coord_enabled)) = coord_spec
+    if let Some(NikonCoordSpec(w_off, h_off, x_off, y_off, bw_off, bh_off, focus_off, coord_enabled)) =
+        coord_spec
     {
         if coord_enabled {
             if let (Some(af_w), Some(af_h), Some(ax), Some(ay)) = (
@@ -755,12 +837,10 @@ fn parse_nikon_af_info2(
                             boxes.push(grid_box(
                                 r,
                                 c,
-                                rows,
-                                cols,
+                                (rows, cols),
                                 (0.08, 0.92),
                                 (0.08, 0.92),
-                                0.036,
-                                0.046,
+                                (0.036, 0.046),
                                 orientation,
                             ));
                             if boxes.len() >= 16 {
@@ -802,7 +882,7 @@ fn parse_nikon_af_info2(
         match schema {
             1 => {
                 let (r, c) = nikon_51pt_rc(pt)?;
-                Some(grid_box(r, c, 5, 11, (0.18, 0.82), (0.24, 0.76), 0.042, 0.056, orientation))
+                Some(grid_box(r, c, (5, 11), (0.18, 0.82), (0.24, 0.76), (0.042, 0.056), orientation))
             }
             2 => {
                 let (cx, cy) = nikon_11pt_xy(pt)?;
@@ -810,7 +890,7 @@ fn parse_nikon_af_info2(
             }
             3 => {
                 let (r, c) = nikon_39pt_rc(pt)?;
-                Some(grid_box(r, c, 5, 11, (0.20, 0.80), (0.25, 0.75), 0.042, 0.056, orientation))
+                Some(grid_box(r, c, (5, 11), (0.20, 0.80), (0.25, 0.75), (0.042, 0.056), orientation))
             }
             7 => {
                 // 153-point (Multi-CAM 20K): D5 / D500 / D850 / D6
@@ -820,11 +900,11 @@ fn parse_nikon_af_info2(
                 } else {
                     ((0.15, 0.85), (0.22, 0.78))
                 };
-                Some(grid_box(r, c, 9, 17, x_span, y_span, 0.032, 0.044, orientation))
+                Some(grid_box(r, c, (9, 17), x_span, y_span, (0.032, 0.044), orientation))
             }
             8 => {
                 let (r, c) = nikon_81pt_rc(pt)?;
-                Some(grid_box(r, c, 9, 9, (0.10, 0.90), (0.10, 0.90), 0.045, 0.055, orientation))
+                Some(grid_box(r, c, (9, 9), (0.10, 0.90), (0.10, 0.90), (0.045, 0.055), orientation))
             }
             9 if pt == 1 => {
                 Some(make_centered_box(0.5, 0.5, 0.04, 0.052, "af_point", true, orientation))
@@ -863,7 +943,7 @@ fn parse_nikon_af_info2(
         };
         if let Some(mask) = data.get(mask_off..mask_off + byte_len) {
             if schema == 2 {
-                let bits = u16_at(mask, 0, Endian::Little).unwrap_or(0);
+                let bits = u16_at(mask, 0, mn_e).unwrap_or(0);
                 for bit in 0..11u8 {
                     if (bits & (1u16 << bit)) != 0 {
                         if let Some((cx, cy)) = nikon_11pt_xy(bit + 1) {
@@ -933,6 +1013,42 @@ fn parse_nikon_af_info_legacy(data: &[u8], mn_e: Endian, orientation: u32) -> Op
     })
 }
 
+fn extract_nikon_from_entries(
+    entries: &[IfdEntry<'_>],
+    mn_e: Endian,
+    orientation: u32,
+    model: &str,
+    bounds: Option<(usize, usize)>,
+) -> Option<FocusOverlayData> {
+    if let Some(ent) = entries.iter().find(|x| x.tag == 0x00b7) {
+        let within = bounds
+            .map(|(mn_off, mn_len)| entry_within_mn(ent, mn_off, mn_len))
+            .unwrap_or(true);
+        if within {
+            if let Some(bytes) = ent.data {
+                if let Some(res) = parse_nikon_af_info2(bytes, mn_e, orientation, model) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+
+    if let Some(ent) = entries.iter().find(|x| x.tag == 0x0088) {
+        let within = bounds
+            .map(|(mn_off, mn_len)| entry_within_mn(ent, mn_off, mn_len))
+            .unwrap_or(true);
+        if within {
+            if let Some(bytes) = ent.data {
+                if let Some(res) = parse_nikon_af_info_legacy(bytes, mn_e, orientation) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn parse_nikon_makernote(
     tiff_base: &[u8],
     mn: &[u8],
@@ -940,53 +1056,49 @@ fn parse_nikon_makernote(
     orientation: u32,
     model: &str,
 ) -> Option<FocusOverlayData> {
-    let mn_offset = (mn.as_ptr() as usize).saturating_sub(tiff_base.as_ptr() as usize);
-    let in_parent =
-        mn.as_ptr() as usize >= tiff_base.as_ptr() as usize && mn_offset + mn.len() <= tiff_base.len();
+    let mn_offset = slice_offset_in_parent(tiff_base, mn);
 
     // Nikon Type 3 MakerNote wraps an independent TIFF container starting at byte 10 after "Nikon\0..."
-    let (entries, mn_e) = if mn.len() >= 18 && mn.starts_with(b"Nikon\0") {
+    if mn.len() >= 18 && mn.starts_with(b"Nikon\0") {
         let mn_tiff = &mn[10..];
         if let Some((te, ifd_off)) = tiff_header(mn_tiff) {
-            (parse_ifd(mn_tiff, ifd_off, te)?.0, te)
-        } else if in_parent {
-            (
-                parse_ifd(tiff_base, mn_offset + 8, outer_e)
-                    .or_else(|| parse_ifd(mn, 8, outer_e))?
-                    .0,
+            let (entries, _) = parse_ifd(mn_tiff, ifd_off, te)?;
+            return extract_nikon_from_entries(&entries, te, orientation, model, None);
+        }
+        if let Some(off) = mn_offset {
+            if let Some(ifd_off) = off.checked_add(8) {
+                if let Some((entries, _)) = parse_ifd(tiff_base, ifd_off, outer_e) {
+                    if let Some(res) = extract_nikon_from_entries(
+                        &entries,
+                        outer_e,
+                        orientation,
+                        model,
+                        Some((off, mn.len())),
+                    ) {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+        let (entries, _) = parse_ifd(mn, 8, outer_e)?;
+        return extract_nikon_from_entries(&entries, outer_e, orientation, model, None);
+    }
+
+    if let Some(off) = mn_offset {
+        if let Some((entries, _)) = parse_ifd(tiff_base, off, outer_e) {
+            if let Some(res) = extract_nikon_from_entries(
+                &entries,
                 outer_e,
-            )
-        } else {
-            (parse_ifd(mn, 8, outer_e)?.0, outer_e)
-        }
-    } else if in_parent {
-        (
-            parse_ifd(tiff_base, mn_offset, outer_e)
-                .or_else(|| parse_ifd(mn, 0, outer_e))?
-                .0,
-            outer_e,
-        )
-    } else {
-        (parse_ifd(mn, 0, outer_e)?.0, outer_e)
-    };
-
-    if let Some(ent) = entries.iter().find(|x| x.tag == 0x00b7) {
-        if let Some(bytes) = ent.data {
-            if let Some(res) = parse_nikon_af_info2(bytes, mn_e, orientation, model) {
+                orientation,
+                model,
+                Some((off, mn.len())),
+            ) {
                 return Some(res);
             }
         }
     }
-
-    if let Some(ent) = entries.iter().find(|x| x.tag == 0x0088) {
-        if let Some(bytes) = ent.data {
-            if let Some(res) = parse_nikon_af_info_legacy(bytes, mn_e, orientation) {
-                return Some(res);
-            }
-        }
-    }
-
-    None
+    let (entries, _) = parse_ifd(mn, 0, outer_e)?;
+    extract_nikon_from_entries(&entries, outer_e, orientation, model, None)
 }
 
 /// Parses MakerNotes from a standard TIFF container (TIFF-RAW or EXIF APP1 payload).
@@ -1173,24 +1285,33 @@ fn scan_iso_boxes<'a>(
         return;
     }
     let mut off = 0usize;
-    while off + 8 <= buf.len() {
+    while off.checked_add(8).is_some_and(|e| e <= buf.len()) {
         let size32 = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
         let btype = &buf[off + 4..off + 8];
         let (hdr, box_size) = if size32 == 1 {
-            if off + 16 > buf.len() {
+            let Some(hdr16_end) = off.checked_add(16) else {
+                break;
+            };
+            if hdr16_end > buf.len() {
                 break;
             }
-            let s64 = u64::from_be_bytes(buf[off + 8..off + 16].try_into().unwrap()) as usize;
-            (16usize, s64)
+            let s64 = u64::from_be_bytes(buf[off + 8..off + 16].try_into().unwrap());
+            let Ok(sz) = usize::try_from(s64) else {
+                break;
+            };
+            (16usize, sz)
         } else if size32 == 0 {
             (8usize, buf.len() - off)
         } else {
             (8usize, size32)
         };
-        if box_size < hdr || off + box_size > buf.len() {
+        let Some(box_end) = off.checked_add(box_size) else {
+            break;
+        };
+        if box_size < hdr || box_end > buf.len() {
             break;
         }
-        let payload = &buf[off + hdr..off + box_size];
+        let payload = &buf[off + hdr..box_end];
         if btype == b"CMT1" {
             *cmt1 = Some(payload);
         } else if btype == b"CMT3" {
@@ -1201,7 +1322,7 @@ fn scan_iso_boxes<'a>(
             // Canon CR3 metadata UUID container holds CMT1..CMT4 right after 16-byte UUID
             scan_iso_boxes(&payload[16..], depth + 1, cmt1, cmt3);
         }
-        off += box_size;
+        off = box_end;
     }
 }
 
@@ -1221,14 +1342,11 @@ fn parse_raf_focus(data: &[u8], display_orientation_override: Option<u32>) -> Op
 
 fn read_header_or_file(path: &Path) -> Option<Vec<u8>> {
     let f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len() as usize;
     // MakerNotes / APP1 / CR3 CMT boxes / RAF embedded JPEG reside near the start;
     // cap read at 24 MB to handle large RAF/CR3/TIFF headers cleanly without buffering huge raw sensors unnecessarily.
-    let cap = len.min(24 * 1024 * 1024);
-    let mut reader = BufReader::new(f);
-    let mut buf = vec![0u8; cap];
-    let n = reader.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let cap = f.metadata().ok()?.len().min(24 * 1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    f.take(cap as u64).read_to_end(&mut buf).ok()?;
     Some(buf)
 }
 
@@ -1268,60 +1386,83 @@ fn parse_single_file_native(
     None
 }
 
-fn has_system_exiftool() -> bool {
-    static HAS_EXIFTOOL: OnceLock<bool> = OnceLock::new();
-    *HAS_EXIFTOOL.get_or_init(|| {
-        let mut cmd = std::process::Command::new("exiftool");
-        cmd.arg("-ver");
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(0x08000000);
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take()?;
+    let stderr_pipe = child.stderr.take()?;
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(16 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.take(1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    status.map(|st| std::process::Output {
+        status: st,
+        stdout,
+        stderr,
     })
 }
 
-fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<FocusOverlayData> {
-    if !has_system_exiftool() {
-        return None;
-    }
-    let mut cmd = std::process::Command::new("exiftool");
-    cmd.args([
-        "-j",
-        "-n",
-        "-Make",
-        "-Orientation",
-        "-ImageWidth",
-        "-ImageHeight",
-        "-FocusLocation",
-        "-FocusLocation2",
-        "-SubjectArea",
-        "-AFPointPosition",
-        "-FocusPixel",
-        "-AFImageWidth",
-        "-AFImageHeight",
-        "-AFAreaXPosition",
-        "-AFAreaYPosition",
-        "-AFAreaWidth",
-        "-AFAreaHeight",
-        "-AFAreaXPositions",
-        "-AFAreaYPositions",
-        "-AFAreaWidths",
-        "-AFAreaHeights",
-        "-AFPointsInFocus",
-        "-FacesDetected",
-        "-Face1Position",
-        "-Face2Position",
-    ]);
-    cmd.arg(path);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x08000000);
+fn system_exiftool_path() -> Option<&'static Path> {
+    static EXIFTOOL_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    EXIFTOOL_PATH
+        .get_or_init(|| {
+            let exe = crate::video_ai::find_tool_executable("exiftool")?;
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("-ver");
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(0x08000000);
+            let ok = run_command_with_timeout(cmd, std::time::Duration::from_secs(3))
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                Some(exe)
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
 
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let arr: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let obj = arr.get(0)?.as_object()?;
-
+fn parse_exiftool_json_focus(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    orientation_override: Option<u32>,
+) -> Option<FocusOverlayData> {
     let orient = orientation_override.unwrap_or_else(|| {
         obj.get("Orientation")
             .and_then(|v| v.as_u64())
@@ -1335,13 +1476,15 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
             return Vec::new();
         };
         if let Some(s) = val.as_str() {
-            s.split_whitespace()
-                .filter_map(|p| p.parse::<f32>().ok())
+            s.split(|c: char| c.is_whitespace() || c == ',')
+                .filter_map(|p| p.parse::<f32>().ok().filter(|n| n.is_finite()))
                 .collect()
         } else if let Some(a) = val.as_array() {
             a.iter()
                 .filter_map(|x| x.as_f64().map(|n| n as f32))
                 .collect()
+        } else if let Some(n) = val.as_f64() {
+            vec![n as f32]
         } else {
             Vec::new()
         }
@@ -1349,17 +1492,45 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
 
     let mut boxes = Vec::new();
 
-    // Face positions (Sony format: [top, left, height, width] in 0..1000 or pixels)
-    for fkey in ["Face1Position", "Face2Position"] {
-        let fv = parse_nums(fkey);
-        if fv.len() >= 4 && img_w > 0.0 && img_h > 0.0 {
-            let (top, left, fh, fw) = (fv[0], fv[1], fv[2], fv[3]);
-            if fh > 0.0 && fw > 0.0 && left < img_w && top < img_h {
+    // Face positions (Sony format: [top, left, height, width] in 0..1000 normalized or full-image pixels)
+    let faces_detected = obj.get("FacesDetected").and_then(|v| v.as_i64());
+    if faces_detected != Some(0) {
+        let fd_frame = parse_nums("FaceDetectFrameSize");
+        for fkey in ["Face1Position", "Face2Position"] {
+            let fv = parse_nums(fkey);
+            if fv.len() >= 4 {
+                let (top, left, fh, fw) = (fv[0], fv[1], fv[2], fv[3]);
+                if fh <= 0.0 || fw <= 0.0 || left < 0.0 || top < 0.0 {
+                    continue;
+                }
+                let (denom_w, denom_h) = if fd_frame.len() >= 2
+                    && fd_frame[0] > 0.0
+                    && fd_frame[1] > 0.0
+                    && left <= fd_frame[0]
+                    && top <= fd_frame[1]
+                {
+                    (fd_frame[0], fd_frame[1])
+                } else if top + fh <= 1000.0
+                    && left + fw <= 1000.0
+                    && (img_w <= 0.0
+                        || img_h <= 0.0
+                        || img_w > 1000.0
+                        || img_h > 1000.0
+                        || left + fw > img_w
+                        || top + fh > img_h)
+                {
+                    (1000.0, 1000.0)
+                } else if img_w > 0.0 && img_h > 0.0 && left < img_w && top < img_h {
+                    (img_w, img_h)
+                } else {
+                    continue;
+                };
+
                 let (x, y, w, h) = orient_norm_rect(
-                    left / img_w,
-                    top / img_h,
-                    fw / img_w,
-                    fh / img_h,
+                    left / denom_w,
+                    top / denom_h,
+                    fw / denom_w,
+                    fh / denom_h,
                     orient,
                 );
                 boxes.push(FocusPointBox {
@@ -1417,30 +1588,65 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
     if boxes.is_empty() {
         let af_w = obj.get("AFImageWidth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
         let af_h = obj.get("AFImageHeight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        let ax = obj.get("AFAreaXPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        let ay = obj.get("AFAreaYPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-        if af_w > 0.0 && af_h > 0.0 && (ax > 0.0 || ay > 0.0) && ax <= af_w && ay <= af_h {
-            let aw = obj.get("AFAreaWidth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let ah = obj.get("AFAreaHeight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let bw = if aw > 0.0 {
-                (aw / af_w).clamp(0.018, 0.85)
-            } else {
-                0.042
-            };
-            let bh = if ah > 0.0 {
-                (ah / af_h).clamp(0.018, 0.85)
-            } else {
-                (0.042 * (af_w / af_h)).clamp(0.025, 0.09)
-            };
-            boxes.push(make_centered_box(
-                ax / af_w,
-                ay / af_h,
-                bw,
-                bh,
-                "af_point",
-                true,
-                orient,
-            ));
+        if af_w > 0.0 && af_h > 0.0 {
+            let xs = parse_nums("AFAreaXPositions");
+            let ys = parse_nums("AFAreaYPositions");
+            let ws = parse_nums("AFAreaWidths");
+            let hs = parse_nums("AFAreaHeights");
+            let in_focus_idxs: Vec<usize> = parse_nums("AFPointsInFocus")
+                .into_iter()
+                .filter(|n| *n >= 0.0)
+                .map(|n| n.round() as usize)
+                .collect();
+            let pts_len = xs.len().min(ys.len());
+            if pts_len > 0 && !in_focus_idxs.is_empty() {
+                for idx in in_focus_idxs {
+                    if idx >= pts_len {
+                        continue;
+                    }
+                    let cx = (0.5 + xs[idx] / af_w).clamp(0.02, 0.98);
+                    let cy = (0.5 - ys[idx] / af_h).clamp(0.02, 0.98);
+                    let bw = ws
+                        .get(idx)
+                        .map(|w| (w.abs() / af_w).clamp(0.016, 0.45))
+                        .unwrap_or(0.042);
+                    let bh = hs
+                        .get(idx)
+                        .map(|h| (h.abs() / af_h).clamp(0.016, 0.45))
+                        .unwrap_or((0.042 * (af_w / af_h)).clamp(0.025, 0.09));
+                    boxes.push(make_centered_box(cx, cy, bw, bh, "af_point", true, orient));
+                    if boxes.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        if boxes.is_empty() {
+            let ax = obj.get("AFAreaXPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let ay = obj.get("AFAreaYPosition").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            if af_w > 0.0 && af_h > 0.0 && (ax > 0.0 || ay > 0.0) && ax <= af_w && ay <= af_h {
+                let aw = obj.get("AFAreaWidth").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let ah = obj.get("AFAreaHeight").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let bw = if aw > 0.0 {
+                    (aw / af_w).clamp(0.018, 0.85)
+                } else {
+                    0.042
+                };
+                let bh = if ah > 0.0 {
+                    (ah / af_h).clamp(0.018, 0.85)
+                } else {
+                    (0.042 * (af_w / af_h)).clamp(0.025, 0.09)
+                };
+                boxes.push(make_centered_box(
+                    ax / af_w,
+                    ay / af_h,
+                    bw,
+                    bh,
+                    "af_point",
+                    true,
+                    orient,
+                ));
+            }
         }
     }
 
@@ -1465,6 +1671,50 @@ fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<
             .map(|m| format!("{} ExifTool", m.trim())),
         boxes,
     })
+}
+
+fn try_exiftool_focus(path: &Path, orientation_override: Option<u32>) -> Option<FocusOverlayData> {
+    let exiftool = system_exiftool_path()?;
+    let mut cmd = std::process::Command::new(exiftool);
+    cmd.args([
+        "-j",
+        "-n",
+        "-Make",
+        "-Orientation",
+        "-ImageWidth",
+        "-ImageHeight",
+        "-FocusLocation",
+        "-FocusLocation2",
+        "-SubjectArea",
+        "-AFPointPosition",
+        "-FocusPixel",
+        "-AFImageWidth",
+        "-AFImageHeight",
+        "-AFAreaXPosition",
+        "-AFAreaYPosition",
+        "-AFAreaWidth",
+        "-AFAreaHeight",
+        "-AFAreaXPositions",
+        "-AFAreaYPositions",
+        "-AFAreaWidths",
+        "-AFAreaHeights",
+        "-AFPointsInFocus",
+        "-FacesDetected",
+        "-FaceDetectFrameSize",
+        "-Face1Position",
+        "-Face2Position",
+    ]);
+    cmd.arg(path);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000);
+
+    let out = run_command_with_timeout(cmd, std::time::Duration::from_secs(8))?;
+    if !out.status.success() {
+        return None;
+    }
+    let arr: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let obj = arr.as_array()?.first()?.as_object()?;
+    parse_exiftool_json_focus(obj, orientation_override)
 }
 
 pub fn extract_focus_overlay(jpg_path: Option<&str>, raw_path: Option<&str>) -> Option<FocusOverlayData> {
@@ -1600,10 +1850,10 @@ pub fn compute_sharpness_and_hotspot(
     let mut best_hy = 0.5f32;
     for cy in 0..gy_cells {
         let y0 = (cy * h) / gy_cells;
-        let y1 = (((cy + 1) * h) / gy_cells).max(y0 + 1).min(h);
+        let y1 = (((cy + 1) * h) / gy_cells).clamp(y0 + 1, h);
         for cx in 0..gx_cells {
             let x0 = (cx * w) / gx_cells;
-            let x1 = (((cx + 1) * w) / gx_cells).max(x0 + 1).min(w);
+            let x1 = (((cx + 1) * w) / gx_cells).clamp(x0 + 1, w);
             let mut sum = 0u64;
             let mut sum_sq = 0u64;
             let mut cnt = 0u64;
@@ -1675,7 +1925,7 @@ pub fn compute_sharpness_and_hotspot(
     // 3. No AF box fallback: measure top-4% sharpest edge RMS across the image (ignores flat/bokeh areas)
     let mut vals = energy;
     vals.sort_unstable_by(|a, b| b.cmp(a));
-    let top_n = (vals.len() / 25).max(32).min(vals.len());
+    let top_n = (vals.len() / 25).clamp(32.min(vals.len()), vals.len());
     let top_sq: u64 = vals[..top_n].iter().map(|&v| (v as u64) * (v as u64)).sum();
     let score = ((top_sq as f32) / (top_n as f32)).sqrt();
     (score, best_hx, best_hy)
@@ -1724,8 +1974,8 @@ pub fn compute_clipping_payload_from_image(img: image::DynamicImage) -> Vec<u8> 
     payload.extend_from_slice(&(w as u32).to_le_bytes());
     payload.extend_from_slice(&(h as u32).to_le_bytes());
 
-    for px in src.chunks_exact(3) {
-        let [r, g, b] = [px[0], px[1], px[2]];
+    let (pixels, _) = src.as_chunks::<3>();
+    for &[r, g, b] in pixels {
         let high_count = (r >= 251) as u8 + (g >= 251) as u8 + (b >= 251) as u8;
         let is_high = high_count >= 2;
         let is_low = r <= 4 && g <= 4 && b <= 4;
@@ -2152,5 +2402,176 @@ mod tests {
         assert_eq!(res_mask.boxes.len(), 1);
         let cxm = res_mask.boxes[0].x + res_mask.boxes[0].w * 0.5;
         assert!((cxm - cx37).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_malformed_cr3_iso_box_64bit_overflow_safe() {
+        let mut cr3 = Vec::new();
+        // Valid ftyp box (16 bytes) so off > 0 when hitting malformed 64-bit box
+        cr3.extend_from_slice(&16u32.to_be_bytes());
+        cr3.extend_from_slice(b"ftyp");
+        cr3.extend_from_slice(b"crx \0\0\0\0");
+        // Malformed moov box with size32=1 and u64::MAX - 4 (would wrap on off + box_size)
+        cr3.extend_from_slice(&1u32.to_be_bytes());
+        cr3.extend_from_slice(b"moov");
+        cr3.extend_from_slice(&(u64::MAX - 4).to_be_bytes());
+        assert!(parse_cr3_focus(&cr3, Some(1)).is_none());
+
+        // Truncated 64-bit box header (< 16 bytes remaining)
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&1u32.to_be_bytes());
+        trunc.extend_from_slice(b"moov");
+        trunc.extend_from_slice(&[0u8; 4]);
+        assert!(parse_cr3_focus(&trunc, Some(1)).is_none());
+    }
+
+    #[test]
+    fn test_nikon_big_endian_11pt_bitmask_and_canon_i16_min_and_mn_relative_fallback() {
+        // 1. RS-MEDIA-12: Big-Endian Nikon 11-pt (schema == 2) Center point = 0x0001 ([0x00, 0x01] BE)
+        let mut af11 = vec![0u8; 0x10];
+        af11[0..4].copy_from_slice(b"0100");
+        af11[4] = 0; // Phase detect OVF
+        af11[6] = 2; // 11-point schema
+        af11[7] = 0; // PrimaryAFPoint unset -> bitmask fallback at 0x08..0x0a
+        af11[8..10].copy_from_slice(&0x0001u16.to_be_bytes());
+        let res11 = parse_focus_from_tiff(&build_nikon_test_tiff(1, b"NIKON D90\0", &af11), None, None).unwrap();
+        let cx = res11.boxes[0].x + res11.boxes[0].w * 0.5;
+        let cy = res11.boxes[0].y + res11.boxes[0].h * 0.5;
+        assert!((cx - 0.50).abs() < 0.01, "expected Center x=0.50, got {}", cx);
+        assert!((cy - 0.50).abs() < 0.01, "expected Center y=0.50, got {}", cy);
+
+        // 2. RS-MEDIA-13: parse_canon_af_info handles i16::MIN width/height without debug panic
+        let min_vals: Vec<i16> = vec![40, 1, 1, 1, 6000, 4000, 6000, 4000, i16::MIN, i16::MIN, 0, 0, 1, 1];
+        let min_res = parse_canon_af_info(&min_vals, 1, "AFInfo2").unwrap();
+        assert_eq!(min_res.boxes.len(), 1);
+
+        // 3. RS-MEDIA-13: Sony MakerNote whose IFD header parses inside tiff_base, but ptr=26 is mn-relative
+        let mut tiff = vec![0u8; 256];
+        tiff[0..4].copy_from_slice(b"II*\0");
+        tiff[4..8].copy_from_slice(&8u32.to_le_bytes());
+        // Put misleading non-zero bytes at tiff[26..34] so tiff_base[26..] would fail or misread
+        tiff[26..34].copy_from_slice(&[0u8, 0, 0, 0, 100, 0, 100, 0]);
+        let ifd0_off = 8usize;
+        let make_off = 60usize;
+        tiff[make_off..make_off + 5].copy_from_slice(b"SONY\0");
+        let exif_off = 70usize;
+        let mn_off = 120usize;
+
+        tiff[ifd0_off..ifd0_off + 2].copy_from_slice(&2u16.to_le_bytes());
+        let mut cur = Vec::new();
+        push_ifd_entry(&mut cur, 0x010f, 2, 5, make_off as u32);
+        push_ifd_entry(&mut cur, 0x8769, 4, 1, exif_off as u32);
+        cur.extend_from_slice(&0u32.to_le_bytes());
+        tiff[ifd0_off + 2..ifd0_off + 2 + cur.len()].copy_from_slice(&cur);
+
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"SONY DSC \0\0\0");
+        mn.extend_from_slice(&1u16.to_le_bytes());
+        let mn_data_rel = 12 + 2 + 12 + 4; // 30 (mn-relative, < mn_off=120!)
+        let mut mbuf = Vec::new();
+        push_ifd_entry(&mut mbuf, 0x2027, 3, 4, mn_data_rel as u32);
+        mbuf.extend_from_slice(&0u32.to_le_bytes());
+        mn.extend_from_slice(&mbuf);
+        for val in [6000u16, 4000u16, 1500u16, 2000u16] {
+            mn.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.resize(mn_off + mn.len(), 0);
+        tiff[mn_off..mn_off + mn.len()].copy_from_slice(&mn);
+
+        tiff[exif_off..exif_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        let mut ebuf = Vec::new();
+        push_ifd_entry(&mut ebuf, 0x927c, 7, mn.len() as u32, mn_off as u32);
+        ebuf.extend_from_slice(&0u32.to_le_bytes());
+        tiff[exif_off + 2..exif_off + 2 + ebuf.len()].copy_from_slice(&ebuf);
+
+        let sony_res = parse_focus_from_tiff(&tiff, Some(1), None).unwrap();
+        let scx = sony_res.boxes[0].x + sony_res.boxes[0].w * 0.5;
+        let scy = sony_res.boxes[0].y + sony_res.boxes[0].h * 0.5;
+        assert!((scx - 0.25).abs() < 0.02);
+        assert!((scy - 0.50).abs() < 0.02);
+    }
+
+    #[test]
+    fn test_exiftool_json_sony_0_1000_and_canon_plural_tags() {
+        // 1. Sony Face1Position in 0..1000 normalized coords on a 6000x4000 image
+        let sony_json: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "Make": "SONY",
+            "Orientation": 1,
+            "ImageWidth": 6000,
+            "ImageHeight": 4000,
+            "FacesDetected": 1,
+            "Face1Position": "200 300 200 150"
+        }))
+        .unwrap();
+        let face_res = parse_exiftool_json_focus(&sony_json, None).unwrap();
+        assert_eq!(face_res.boxes[0].kind, "face");
+        assert!((face_res.boxes[0].x - 0.30).abs() < 0.005);
+        assert!((face_res.boxes[0].y - 0.20).abs() < 0.005);
+        assert!((face_res.boxes[0].w - 0.15).abs() < 0.005);
+        assert!((face_res.boxes[0].h - 0.20).abs() < 0.005);
+
+        // 2. Canon plural AFAreaXPositions / AFPointsInFocus
+        let canon_json: serde_json::Map<String, serde_json::Value> = serde_json::from_value(serde_json::json!({
+            "Make": "Canon",
+            "Orientation": 1,
+            "AFImageWidth": 6000,
+            "AFImageHeight": 4000,
+            "AFAreaWidths": "300 300",
+            "AFAreaHeights": "300 300",
+            "AFAreaXPositions": "0 1500",
+            "AFAreaYPositions": "0 1000",
+            "AFPointsInFocus": 1
+        }))
+        .unwrap();
+        let canon_res = parse_exiftool_json_focus(&canon_json, None).unwrap();
+        assert_eq!(canon_res.boxes.len(), 1);
+        let ccx = canon_res.boxes[0].x + canon_res.boxes[0].w * 0.5;
+        let ccy = canon_res.boxes[0].y + canon_res.boxes[0].h * 0.5;
+        assert!((ccx - 0.75).abs() < 0.01);
+        assert!((ccy - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_orient_norm_rect_edge_boxes_all_orientations() {
+        let edge_cases = [
+            (0.0, 0.0, 0.001, 0.001),
+            (0.997, 0.0, 0.003, 0.003),
+            (0.0, 0.998, 0.02, 0.002),
+            (0.997, 0.998, 0.003, 0.002),
+            (1.0, 1.0, 0.01, 0.01),
+            (0.999, 0.999, 0.0, 0.0),
+            (0.995, 0.995, 0.005, 0.005),
+            (f32::NAN, 0.999, f32::NAN, 0.001),
+        ];
+        for orient in 1..=8 {
+            for &(x, y, w, h) in &edge_cases {
+                let (ox, oy, ow, oh) = orient_norm_rect(x, y, w, h, orient);
+                assert!(ox.is_finite() && (0.0..=0.995).contains(&ox), "orient={orient} ox={ox}");
+                assert!(oy.is_finite() && (0.0..=0.995).contains(&oy), "orient={orient} oy={oy}");
+                assert!(ow.is_finite() && (0.005..=1.0).contains(&ow), "orient={orient} ow={ow}");
+                assert!(oh.is_finite() && (0.005..=1.0).contains(&oh), "orient={orient} oh={oh}");
+                assert!(ox + ow <= 1.0 + 1e-5, "orient={orient} ox+ow={}", ox + ow);
+                assert!(oy + oh <= 1.0 + 1e-5, "orient={orient} oy+oh={}", oy + oh);
+            }
+
+            let sony_edge_json: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_value(serde_json::json!({
+                    "Make": "SONY",
+                    "ImageWidth": 6000,
+                    "ImageHeight": 4000,
+                    "FacesDetected": 2,
+                    "Face1Position": "0 997 3 3",
+                    "Face2Position": "998 1000 2 2"
+                }))
+                .unwrap();
+            let res = parse_exiftool_json_focus(&sony_edge_json, Some(orient)).unwrap();
+            assert_eq!(res.boxes.len(), 2);
+            for b in &res.boxes {
+                assert!((0.0..=0.995).contains(&b.x));
+                assert!((0.0..=0.995).contains(&b.y));
+                assert!(b.w >= 0.005 && b.x + b.w <= 1.0 + 1e-5);
+                assert!(b.h >= 0.005 && b.y + b.h <= 1.0 + 1e-5);
+            }
+        }
     }
 }

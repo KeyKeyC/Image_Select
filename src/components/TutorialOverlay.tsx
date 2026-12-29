@@ -5,10 +5,10 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Loader2,
   Sparkles,
   X,
 } from "lucide-react";
+import { CdsButton } from "./CdsButton";
 
 export interface TutorialLiveStatus {
   multiSelected: boolean;
@@ -51,7 +51,7 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     placement: "bottom-right",
     title: `网格相册 & ${MOD_KEY} / Shift 批量多选`,
     description:
-      `注意到第一张例图的「J+R」角标了吗？同名的 JPG 与 RAW 已自动合并为 1 个审片单元。在网格中支持拖动左下角滑块调整卡片大小，按住 ${MOD_KEY}+点击 或 Shift+点击 可一次框选多张图片批量操作。`,
+      `注意到第一张例图的「JPG+RAW」角标了吗？同名的 JPG 与 RAW 已自动合并为 1 个审片单元。在网格中支持拖动右上角「缩略图大小」滑块调整卡片尺寸，按住 ${MOD_KEY}+点击 或 Shift+点击 可一次框选多张图片批量操作。`,
     actionHint: `动手试试：按住 ${MOD_KEY} 或 Shift 点击任意 2 张示例图卡片。`,
     checkDone: (s) => s.multiSelected,
   },
@@ -71,7 +71,7 @@ export const TUTORIAL_STEPS: TutorialStepDef[] = [
     placement: "top",
     title: "大图精审：光标局部放大 & 胶片条浏览",
     description:
-      `已为您切入大图视图！按 ← / → 切换素材，主画面滚轮或按 Z 键可以光标为中心 100%~500% 放大查验对焦锐度。下方胶片条支持鼠标上下滚轮左右滚动浏览、${MOD_KEY} / Shift 多选，并通过上方浮条一键「保留 / 重置 / 去除」。`,
+      `已为您切入大图视图！按 ← / → 切换素材，主画面滚轮或按 Z 键可以光标为中心 100%~500% 放大查验对焦锐度，按 F 键可随时开启「合焦峰值 + 相机对焦点」。下方胶片条支持鼠标上下滚轮左右滚动浏览、${MOD_KEY} / Shift 多选，并通过上方浮条一键「保留 / 重置 / 去除」。`,
     actionHint: "动手试试：把鼠标移到画面中心，滚动滚轮或按 Z 键放大细节。",
     checkDone: (s) => s.isZoomed,
   },
@@ -177,45 +177,51 @@ export function TutorialOverlay({
   if (step === 0) {
     return (
       <div
-        className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+        className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
         role="dialog"
         aria-modal="true"
       >
-        <div className="liquid-glass w-full max-w-lg rounded-2xl p-6 space-y-5 shadow-2xl border border-[var(--cds-alpha-3)]">
+        <div
+          data-cds="Dialog"
+          className="cds-dialog-surface cds-dialog-enter bg-surface-2 w-full max-w-lg rounded-2xl p-6 space-y-5"
+        >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#c6613f]/20 border border-[#c6613f]/35 flex items-center justify-center shrink-0">
-                <BookOpen className="w-5 h-5 text-[#c6613f]" />
+              <div className="w-10 h-10 rounded-xl bg-[var(--cds-accent-subtle)] flex items-center justify-center shrink-0">
+                <BookOpen className="w-5 h-5 text-[var(--cds-text-accent)]" />
               </div>
               <div>
-                <div className="text-[11px] font-medium text-[#c6613f]">
+                <div className="text-[12px] font-medium text-[var(--cds-text-accent)]">
                   新手引导 · 可随时跳过
                 </div>
-                <h2 className="text-base font-semibold text-[var(--cds-text-primary)]">
+                <h2 className="font-voice text-[21px] font-semibold text-[var(--cds-text-primary)]">
                   {current.title}
                 </h2>
               </div>
             </div>
-            <button
-              type="button"
+            <CdsButton
+              variant="ghost"
+              size="sm"
               onClick={onSkip}
-              className="cds-press px-2.5 h-7 rounded-lg text-xs text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] hover:bg-[var(--cds-alpha-1)] cursor-pointer shrink-0 flex items-center gap-1"
+              icon={<X className="w-4 h-4" />}
             >
-              <X className="w-3.5 h-3.5" />
               跳过教程
-            </button>
+            </CdsButton>
           </div>
 
-          <p className="text-xs text-[var(--cds-text-secondary)] leading-relaxed">
+          <p className="text-[14px] text-[var(--cds-text-secondary)] leading-relaxed">
             {current.description}
           </p>
 
-          <div className="rounded-xl bg-[var(--cds-alpha-1)] border border-[var(--cds-alpha-2)] p-3 space-y-1.5 text-[11px] text-[var(--cds-text-secondary)]">
+          <div
+            className="rounded-xl bg-[var(--cds-surface-1)] p-4 space-y-2 text-[13px] text-[var(--cds-text-secondary)]"
+            style={{ boxShadow: "var(--cds-panel-shadow)" }}
+          >
             <div className="font-medium text-[var(--cds-text-primary)] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#c6613f]" />
+              <Sparkles className="w-4 h-4 text-[var(--cds-text-accent)]" />
               内置 6 组无版权例图（本地算法生成）：
             </div>
-            <ul className="list-disc pl-4 space-y-0.5 text-[var(--cds-text-muted)]">
+            <ul className="list-disc pl-5 space-y-1 text-[var(--cds-text-muted)]">
               <li>成对示例：JPG + ARW 自动合并识别</li>
               <li>清晰 vs 手抖模糊组：用于体验放大镜与并排对比</li>
               <li>纯 RAW (.DNG)、竖构图与色彩参考卡：体验直方图与 EXIF 检索</li>
@@ -224,39 +230,26 @@ export function TutorialOverlay({
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-1">
             {hasItems && (
-              <button
-                type="button"
+              <CdsButton
+                variant="secondary"
+                size="md"
                 onClick={() => setStep(1)}
-                className="cds-press h-9 px-3.5 rounded-xl bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] cursor-pointer"
               >
                 用当前图库继续教学
-              </button>
+              </CdsButton>
             )}
-            <button
-              type="button"
-              onClick={onSkip}
-              className="cds-press h-9 px-4 rounded-xl bg-[var(--cds-surface-2)] hover:bg-[var(--cds-alpha-1)] border border-[var(--cds-alpha-2)] text-xs text-[var(--cds-text-secondary)] cursor-pointer"
-            >
+            <CdsButton variant="secondary" size="md" onClick={onSkip}>
               暂不需要，跳过
-            </button>
-            <button
-              type="button"
-              disabled={sampleLoading}
+            </CdsButton>
+            <CdsButton
+              variant="primary"
+              size="md"
+              isLoading={sampleLoading}
               onClick={onLoadSamplesAndNext}
-              className="cds-press h-9 px-4 rounded-xl bg-[#c6613f] hover:bg-[#d97757] disabled:opacity-60 text-xs font-medium text-white flex items-center justify-center gap-1.5 cursor-pointer"
+              icon={<Sparkles className="w-3.5 h-3.5" />}
             >
-              {sampleLoading ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  正在合成例图…
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-3.5 h-3.5" />
-                  载入例图并开始教学
-                </>
-              )}
-            </button>
+              {sampleLoading ? "正在合成例图…" : "载入例图并开始教学"}
+            </CdsButton>
           </div>
         </div>
       </div>
@@ -264,8 +257,8 @@ export function TutorialOverlay({
   }
 
   // Interactive spotlight steps (Steps 1..N)
-  const cardWidth = 356;
-  const cardHeightEst = 246;
+  const cardWidth = Math.min(392, Math.max(300, window.innerWidth - 32));
+  const cardHeightEst = 316;
   const margin = 16;
   let cardLeft = Math.max(margin, (window.innerWidth - cardWidth) / 2);
   let cardTop = Math.max(margin, (window.innerHeight - cardHeightEst) / 2);
@@ -307,13 +300,13 @@ export function TutorialOverlay({
       {/* Spotlight cutout ring (allows clicking through into the real app UI) */}
       {rect ? (
         <div
-          className="fixed rounded-2xl border-2 border-[#c6613f] transition-all duration-300 pointer-events-none"
+          className="fixed rounded-2xl border-2 border-[var(--cds-fill-accent)] transition-all duration-300 pointer-events-none"
           style={{
             left: `${Math.max(2, rect.left - 4)}px`,
             top: `${Math.max(2, rect.top - 4)}px`,
             width: `${rect.width + 8}px`,
             height: `${rect.height + 8}px`,
-            boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.56), 0 0 24px rgba(198, 97, 63, 0.45)",
+            boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.56), 0 0 24px hsl(from var(--cds-fill-accent) h s l / 42%)",
           }}
         />
       ) : (
@@ -322,23 +315,26 @@ export function TutorialOverlay({
 
       {/* Floating interactive guide card */}
       <div
+        data-cds="CoachMark"
+        data-variant="accent"
         role="dialog"
         aria-modal="false"
         style={{
           left: `${cardLeft}px`,
           top: `${cardTop}px`,
           width: `${cardWidth}px`,
+          boxShadow: "0 0 0 1px var(--cds-border-accent), var(--cds-shadow-popover)",
         }}
-        className="fixed pointer-events-auto liquid-glass rounded-2xl p-4 space-y-3 shadow-2xl border border-[#c6613f]/40 transition-all duration-200"
+        className="fixed pointer-events-auto cds-popover-surface rounded-2xl p-5 space-y-3.5 transition-all duration-200"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded-full bg-[#c6613f]/20 text-[#c6613f] text-[11px] font-semibold tabular-nums">
+            <span className="px-2.5 py-0.5 rounded-full bg-[var(--cds-accent-subtle)] text-[var(--cds-text-accent)] text-[12px] font-mono font-semibold tabular-nums">
               步骤 {step} / {TUTORIAL_STEPS.length - 1}
             </span>
             {current.checkDone && isDone && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-medium flex items-center gap-1">
-                <CheckCircle2 className="w-3 h-3" />
+              <span className="px-2.5 py-0.5 rounded-full bg-[var(--cds-status-keep-bg)] text-[var(--cds-status-keep)] text-[12px] font-medium flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" />
                 已完成体验
               </span>
             )}
@@ -346,68 +342,61 @@ export function TutorialOverlay({
           <button
             type="button"
             onClick={onSkip}
-            className="text-[11px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer px-1.5 py-0.5 rounded hover:bg-[var(--cds-alpha-1)]"
+            className="text-[12.5px] text-[var(--cds-text-muted)] hover:text-[var(--cds-text-primary)] cursor-pointer px-2 py-1 rounded-md hover:bg-[var(--cds-alpha-1)]"
           >
             跳过教程
           </button>
         </div>
 
         <div className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-[var(--cds-text-primary)]">
+          <h3 className="font-voice text-[17px] font-semibold text-[var(--cds-text-primary)]">
             {current.title}
           </h3>
-          <p className="text-xs text-[var(--cds-text-secondary)] leading-relaxed">
+          <p className="text-[13.5px] text-[var(--cds-text-secondary)] leading-relaxed">
             {current.description}
           </p>
         </div>
 
         <div
-          className={`px-2.5 py-2 rounded-xl text-[11px] leading-snug border ${
+          className={`px-3.5 py-2.5 rounded-xl text-[12.5px] leading-snug ${
             isDone
-              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
-              : "bg-[#c6613f]/10 border-[#c6613f]/25 text-[var(--cds-text-primary)]"
+              ? "bg-[var(--cds-status-keep-bg)] text-[var(--cds-status-keep)] font-medium"
+              : "bg-[var(--cds-accent-subtle)] text-[var(--cds-text-primary)]"
           }`}
         >
           {isDone ? "✓ 太棒了！你已触发该操作，可以点击「下一步」继续。" : current.actionHint}
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-1">
-          <button
-            type="button"
+          <CdsButton
+            variant="secondary"
+            size="md"
             disabled={step <= 1}
             onClick={() => setStep(step - 1)}
-            className="cds-press h-8 px-2.5 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] disabled:opacity-35 text-xs text-[var(--cds-text-secondary)] flex items-center gap-1 cursor-pointer"
+            icon={<ChevronLeft className="w-3.5 h-3.5" />}
           >
-            <ChevronLeft className="w-3.5 h-3.5" />
             上一步
-          </button>
+          </CdsButton>
 
           {isLast ? (
             <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onFinishKeep}
-                className="cds-press h-8 px-2.5 rounded-lg bg-[var(--cds-alpha-1)] hover:bg-[var(--cds-alpha-2)] text-[11px] text-[var(--cds-text-primary)] cursor-pointer"
-              >
+              <CdsButton variant="secondary" size="md" onClick={onFinishKeep}>
                 保留例图练习
-              </button>
-              <button
-                type="button"
-                onClick={onFinishClear}
-                className="cds-press h-8 px-3 rounded-lg bg-[#c6613f] hover:bg-[#d97757] text-xs font-medium text-white cursor-pointer"
-              >
+              </CdsButton>
+              <CdsButton variant="primary" size="md" onClick={onFinishClear}>
                 完成教程
-              </button>
+              </CdsButton>
             </div>
           ) : (
-            <button
-              type="button"
+            <CdsButton
+              variant="primary"
+              size="md"
               onClick={() => setStep(step + 1)}
-              className="cds-press h-8 px-3.5 rounded-lg bg-[#c6613f] hover:bg-[#d97757] text-xs font-medium text-white flex items-center gap-1 cursor-pointer"
+              icon={<ChevronRight className="w-3.5 h-3.5" />}
+              iconPosition="right"
             >
               下一步
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
+            </CdsButton>
           )}
         </div>
       </div>

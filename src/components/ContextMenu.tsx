@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { IS_MAC, MOD_KEY } from "../utils/platform";
 import {
   Check,
@@ -58,27 +58,90 @@ export function ContextMenu({
   onRevealFile,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const isBatch = menu.targetIds.length > 1;
+  const primaryPath =
+    menu.item.jpg_path || menu.item.raw_path || menu.item.video_path || "";
+  const [pos, setPos] = useState<{ left: number; top: number }>(() => ({
+    left: Math.max(8, Math.min(menu.x, window.innerWidth - 268)),
+    top: Math.max(8, Math.min(menu.y, window.innerHeight - 440)),
+  }));
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const margin = 8;
+    const w = el.offsetWidth || 256;
+    const h = Math.min(
+      el.offsetHeight || 440,
+      Math.max(0, window.innerHeight - margin * 2)
+    );
+    const maxLeft = Math.max(margin, window.innerWidth - w - margin);
+    const maxTop = Math.max(margin, window.innerHeight - h - margin);
+    const nextLeft = Math.max(margin, Math.min(menu.x, maxLeft));
+    const nextTop = Math.max(margin, Math.min(menu.y, maxTop));
+    setPos((prev) =>
+      prev.left === nextLeft && prev.top === nextTop
+        ? prev
+        : { left: nextLeft, top: nextTop }
+    );
+  }, [menu, isBatch, primaryPath, onTransformItems]);
 
   useEffect(() => {
     const close = () => onClose();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", onKey);
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        menuRef.current &&
+        e.target instanceof Node &&
+        menuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      onClose();
+    };
+    const onOutsideContextMenu = (e: MouseEvent) => {
+      if (
+        menuRef.current &&
+        e.target instanceof Node &&
+        menuRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      onClose();
+    };
+    const onWheel = (e: WheelEvent) => {
+      const el = menuRef.current;
+      if (
+        el &&
+        e.target instanceof Node &&
+        el.contains(e.target) &&
+        el.scrollHeight > el.clientHeight
+      ) {
+        return;
+      }
+      onClose();
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("contextmenu", onOutsideContextMenu, true);
+    window.addEventListener("wheel", onWheel, { passive: true, capture: true });
+    window.addEventListener("keydown", onKey, true);
     window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
     return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("contextmenu", onOutsideContextMenu, true);
+      window.removeEventListener("wheel", onWheel, { capture: true });
+      window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
     };
   }, [onClose]);
-
-  const left = Math.min(menu.x, window.innerWidth - 268);
-  const top = Math.min(menu.y, window.innerHeight - 440);
-  const isBatch = menu.targetIds.length > 1;
-  const primaryPath =
-    menu.item.jpg_path || menu.item.raw_path || menu.item.video_path || "";
 
   const row = (
     icon: React.ReactNode,
@@ -112,9 +175,9 @@ export function ContextMenu({
     <div
       ref={menuRef}
       data-cds="Menu"
-      style={{ left: `${Math.max(8, left)}px`, top: `${Math.max(8, top)}px` }}
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       onContextMenu={(e) => e.preventDefault()}
-      className="cds-popover-surface cds-dialog-enter fixed z-50 w-64 rounded-xl p-1.5 space-y-0.5"
+      className="cds-popover-surface cds-dialog-enter fixed z-50 w-64 max-h-[calc(100vh-16px)] overflow-y-auto cds-scroll-fade-y rounded-xl p-1.5 space-y-0.5"
     >
       <div className="px-3 py-1.5 text-[12px] font-medium text-[var(--cds-text-muted)] truncate">
         {isBatch
